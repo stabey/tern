@@ -1,0 +1,6 @@
+size 390 844 2
+phone on
+ready
+surface-play "demo.jsonl"
+wait 500
+shot demo
