@@ -24,9 +24,10 @@ use objc2_app_kit::{
 	NSAllRomanInputSourcesLocaleIdentifier, NSAppearanceCustomization, NSAppearanceNameAqua,
 	NSAppearanceNameDarkAqua, NSApplication, NSCursor, NSDragOperation, NSDraggingContext,
 	NSDraggingInfo, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventType,
-	NSMenu, NSMenuItem, NSResponder, NSScreen, NSTextCursorAccessoryPlacement, NSTextInputClient,
-	NSTouch, NSTouchPhase, NSTouchTypeMask, NSTrackingArea, NSTrackingAreaOptions, NSView,
-	NSViewFrameDidChangeNotification, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
+	NSMenu, NSMenuItem, NSModalPanelRunLoopMode, NSResponder, NSScreen,
+	NSTextCursorAccessoryPlacement, NSTextInputClient, NSTouch, NSTouchPhase, NSTouchTypeMask,
+	NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewFrameDidChangeNotification,
+	NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy, NSWindowOcclusionState,
 	NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
 };
 #[cfg(feature = "tray")]
@@ -150,9 +151,13 @@ impl Clock {
 	/// Schedules a new timer without starting its ticks.
 	fn timer(timer: Retained<NSTimer>, interval: f64) -> Self {
 		timer.setFireDate(&NSDate::distantFuture());
-		// SAFETY: this is the current thread's run loop; the mode is an
-		// immutable Foundation constant.
-		unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+		let run_loop = NSRunLoop::currentRunLoop();
+		// SAFETY: this is the current thread's run loop; both modes are
+		// immutable Foundation/AppKit constants.
+		unsafe {
+			run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+			run_loop.addTimer_forMode(&timer, NSModalPanelRunLoopMode);
+		}
 		Self::Timer { timer, interval, paused: Cell::new(true), next: Cell::new(0.0) }
 	}
 
@@ -1679,12 +1684,29 @@ impl StencilView {
 		}
 	}
 
-	/// Requests a display-link frame, or while unpaced one from the main
-	/// queue right away.
+	/// Whether the display link will tick for this view's window right now
+	/// (the window is visible and its screen's display is awake).
+	fn display_link_ticks(&self) -> bool {
+		self.window().is_some_and(|w| {
+			w.occlusionState().contains(NSWindowOcclusionState::Visible)
+				&& w.screen().is_some_and(|s| window::is_awake(&s))
+		})
+	}
+
+	/// Whether requested frames should run via the main-queue / timer fallback
+	/// rather than waiting for the display link: either unpaced mode is active,
+	/// or termination is held while the display link cannot tick (asleep or
+	/// occluded window).
+	fn drives_unpaced(&self) -> bool {
+		self.ivars().unpaced.get() || (window::terminating() && !self.display_link_ticks())
+	}
+
+	/// Requests a display-link frame, or while unpaced (or terminating without
+	/// a ticking display link) one from the main queue right away.
 	pub(crate) fn request_frame(&self) {
 		let iv = self.ivars();
 		iv.frame_requested.set(true);
-		if iv.unpaced.get() {
+		if self.drives_unpaced() {
 			self.queue_unpaced();
 		} else {
 			self.pause_clock(false);
@@ -1721,7 +1743,7 @@ impl StencilView {
 			return;
 		}
 		let view = MainThreadBound::new(Weak::from(self), self.mtm());
-		DispatchQueue::main().post(move || {
+		super::post_main(move || {
 			let Some(mtm) = MainThreadMarker::new() else {
 				return;
 			};
@@ -1734,15 +1756,23 @@ impl StencilView {
 	/// Runs the requested frame unpaced: now, or once the user's cap allows
 	/// it (woken by [`ViewIvars::unpaced_timer`], it runs only if the frame
 	/// is still requested then). A frame that cannot run (the app is in a
-	/// callback) waits for the clock's next tick, which queues it again.
+	/// callback) waits for the clock's next tick, or re-queues if the display
+	/// link is not ticking during termination.
 	fn run_unpaced(&self) {
 		let iv = self.ivars();
 		iv.unpaced_queued.set(false);
-		if !iv.unpaced.get() || !iv.frame_requested.get() || !iv.attached.get() {
+		if !iv.frame_requested.get() || !iv.attached.get() {
+			return;
+		}
+		if !self.drives_unpaced() {
+			self.pause_clock(false);
 			return;
 		}
 		let now = CACurrentMediaTime();
-		let limit = iv.frame_gate.limit();
+		let limit = iv
+			.frame_gate
+			.limit()
+			.or_else(|| (!iv.unpaced.get()).then(|| self.display_hz()));
 		let due = iv.unpaced_gate.due(limit);
 		if now < due {
 			self.arm_unpaced_timer(due - now);
@@ -1757,7 +1787,11 @@ impl StencilView {
 		});
 		if ran.is_none() {
 			iv.frame_requested.set(true);
-			self.pause_clock(false);
+			if self.drives_unpaced() {
+				self.queue_unpaced();
+			} else {
+				self.pause_clock(false);
+			}
 		}
 	}
 
@@ -1780,9 +1814,13 @@ impl StencilView {
 				false,
 			)
 		};
-		// SAFETY: scheduling on the main run loop from the main thread; the
-		// mode is an immutable Foundation constant.
-		unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+		let run_loop = NSRunLoop::mainRunLoop();
+		// SAFETY: scheduling on the main run loop from the main thread; both
+		// modes are immutable Foundation/AppKit constants.
+		unsafe {
+			run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+			run_loop.addTimer_forMode(&timer, NSModalPanelRunLoopMode);
+		}
 		iv.unpaced_timer.replace(Some(timer));
 	}
 
@@ -1819,9 +1857,13 @@ impl StencilView {
 				false,
 			)
 		};
-		// SAFETY: scheduling on the main run loop from the main thread; the
-		// mode is an immutable Foundation constant.
-		unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+		let run_loop = NSRunLoop::mainRunLoop();
+		// SAFETY: scheduling on the main run loop from the main thread; both
+		// modes are immutable Foundation/AppKit constants.
+		unsafe {
+			run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+			run_loop.addTimer_forMode(&timer, NSModalPanelRunLoopMode);
+		}
 		iv.timer_deadline.set(due);
 		iv.timer.replace(Some(timer));
 	}
@@ -2373,9 +2415,13 @@ impl StencilView {
 			// rate until the app caps it ([`Clock::set_rate`]). A fixed 120 Hz
 			// ceiling (ProMotion's) would ask a 144 or 165 Hz display for a
 			// rate its refreshes do not divide into.
+			let run_loop = NSRunLoop::mainRunLoop();
 			// SAFETY: scheduling on the main run loop from the main thread;
-			// the mode is an immutable Foundation constant.
-			unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+			// both modes are immutable Foundation/AppKit constants.
+			unsafe {
+				link.addToRunLoop_forMode(&run_loop, NSRunLoopCommonModes);
+				link.addToRunLoop_forMode(&run_loop, NSModalPanelRunLoopMode);
+			}
 			Clock::Link(link)
 		} else {
 			let interval = 1.0 / hz;
