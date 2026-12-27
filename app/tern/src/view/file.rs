@@ -206,6 +206,7 @@ pub use actions::{
 };
 pub(crate) use bind::shown_kind;
 pub(super) use bind::{sync_preview, text_prefs};
+pub(in crate::view) use close::closing_holds;
 pub(super) use close::loses_text;
 use close::*;
 pub use close::{close_now, close_pane, guard_close, quit, show_table};
@@ -432,6 +433,9 @@ struct Settling {
 	/// Blocks whose unsaved text the user chose not to save: the close
 	/// loses it without asking again.
 	discarded:   Vec<u64>,
+	/// The close currently asking Save / Don't Save / Cancel for a tab or
+	/// session.
+	asking:      Option<guard::Target>,
 	/// The close waiting on saves, and the blocks whose saves it waits on.
 	after_saves: Option<(guard::Target, Vec<u64>)>,
 	/// The close goes on after an answer ([`go_on`]): what was settled

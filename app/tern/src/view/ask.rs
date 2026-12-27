@@ -94,14 +94,16 @@ const PREVIEW: usize = 300;
 #[derive(Default)]
 pub struct Asks {
 	/// The panes with a copy question open.
-	copying: Vec<u64>,
+	copying:         Vec<u64>,
 	/// The questions [`message_box_once`] has open.
-	once:    Vec<Once>,
+	once:            Vec<Once>,
 	/// The close question on screen ([`close`]).
-	closing: Option<DialogHandle>,
+	closing:         Option<DialogHandle>,
+	/// The targets [`Self::closing`] is asking to close.
+	closing_targets: Vec<guard::Target>,
 	/// The pairing question on screen ([`pair`]).
 	#[cfg(native)]
-	pairing: Option<DialogHandle>,
+	pairing:         Option<DialogHandle>,
 }
 
 /// What a message box's answer runs.
@@ -532,9 +534,11 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 	}
 	let detail = details.join(" ");
 	if let Some(open) = app.asks.closing.take() {
+		app.asks.closing_targets.clear();
 		open.close(&mut app.ui);
 	}
 	let scope = over(app);
+	let closing_targets = targets.clone();
 	let handle = Dialog::new(tr!("stage.ask.close", what = AsRef::<str>::as_ref(&what)))
 		.alert()
 		.icon(if ends { Icon::Warn } else { Icon::Info })
@@ -543,6 +547,7 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 			let (targets, fate) = (targets.clone(), fate.clone());
 			crate::view::defer(doc, move |app| {
 				if let Some(open) = app.asks.closing.take() {
+					app.asks.closing_targets.clear();
 					open.close(&mut app.ui);
 				}
 				if fate_of(app, target).exceeds(&fate) {
@@ -554,10 +559,17 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 				for target in targets {
 					guard::perform(app, target);
 				}
+				super::notebook::schedule_autosaves(app);
 				app.render();
 			});
 		})
-		.on_close(|doc| crate::view::defer(doc, |app| app.asks.closing = None))
+		.on_close(|doc| {
+			crate::view::defer(doc, |app| {
+				app.asks.closing = None;
+				app.asks.closing_targets.clear();
+				super::notebook::schedule_autosaves(app);
+			})
+		})
 		.body(move |ui, body| {
 			ui!(retain ui, body =>
 				<div class="tn-ask">
@@ -568,6 +580,18 @@ pub fn close(app: &mut Tern, targets: Vec<guard::Target>, running: &[String]) {
 		})
 		.open(&mut app.ui, scope);
 	app.asks.closing = Some(handle);
+	app.asks.closing_targets = closing_targets;
+	super::notebook::schedule_autosaves(app);
+}
+
+/// Whether the open close confirmation covers block `id`.
+pub(super) fn closing_holds(app: &Tern, id: u64) -> bool {
+	app.asks.closing.is_some()
+		&& app
+			.asks
+			.closing_targets
+			.iter()
+			.any(|&target| guard::holds(app, target, id))
 }
 
 /// Asks whether to give tab `tab` resource limits `limits`, which restarts

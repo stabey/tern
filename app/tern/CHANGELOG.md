@@ -15,6 +15,8 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- Logging out on macOS could stall with unsaved work open, and closing or quitting could autosave a declined notebook or overwrite the Quick Terminal's Drop size
+
 #### omp & agent chats
 
 - Clicking a web address in inline code copied it instead of opening it

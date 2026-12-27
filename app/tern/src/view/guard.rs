@@ -379,6 +379,27 @@ pub(super) fn blocks(app: &Tern, target: Target) -> Vec<u64> {
 	}
 }
 
+/// Whether closing `target` closes block `id`.
+pub(super) fn holds(app: &Tern, target: Target, id: u64) -> bool {
+	let s = &app.session;
+	match target {
+		Target::Pane(pane) | Target::PaneThenWindow(pane) => pane == id,
+		Target::Tab(tab) => s.tab_by_id(tab).is_some_and(|t| t.holds(id)),
+		Target::Space(space) => s.tabs.iter().any(|t| t.space == space && t.holds(id)),
+		Target::Window => s.tabs.iter().any(|t| t.holds(id)),
+	}
+}
+
+/// Whether an active close or quit is still deciding whether block `id` closes.
+pub(super) fn deciding(app: &Tern, id: u64) -> bool {
+	app.close_window
+		|| super::windows::quit::under_way()
+		|| super::ask::closing_holds(app, id)
+		|| super::sqlite::closing_holds(app, id)
+		|| super::notebook::closing_holds(app, id)
+		|| super::file::closing_holds(app, id)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
