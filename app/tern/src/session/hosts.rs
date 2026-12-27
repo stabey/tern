@@ -1514,6 +1514,9 @@ impl Session {
 
 	/// [`Self::add_host`], called `name` unless the hosts file names it.
 	fn add_named(&mut self, address: &str, name: Option<String>) -> Result<HostId, String> {
+		if self.disposable_window() {
+			return Err(String::from("Remote hosts are unavailable in an ephemeral window"));
+		}
 		let spec = parse(address)?;
 		let address = spec.to_string();
 		if let Some(host) = self.hosts.iter().find(|h| h.address() == address) {
@@ -1522,7 +1525,11 @@ impl Session {
 			self.switch_host(id);
 			return Ok(id);
 		}
-		let name = remote::saved_name(&spec).or(name);
+		let name = if self.ephemeral() {
+			name
+		} else {
+			remote::saved_name(&spec).or(name)
+		};
 		let id = self.register_host(spec, name, Some(Show::Saved))?;
 		self.connect_host(id, ConnectReason::Explicit);
 		Ok(id)
@@ -1589,6 +1596,9 @@ impl Session {
 			self.switch_host(id);
 			self.touch();
 			return Ok(id);
+		}
+		if self.disposable_window() {
+			return Err(String::from("Remote hosts are unavailable in an ephemeral window"));
 		}
 		if self.ephemeral {
 			return match found {
@@ -2058,6 +2068,9 @@ impl Session {
 
 	/// Starts connecting to remote host `id` on a worker thread.
 	fn connect_host(&mut self, id: HostId, reason: ConnectReason) {
+		if self.disposable_window() {
+			return;
+		}
 		tracing::debug!(host = id, "remote daemon connection requested");
 		let own = self.window_key.clone();
 		let ephemeral = self.ephemeral;
@@ -2209,6 +2222,9 @@ impl Session {
 	/// taken.
 	#[cfg(hosts)]
 	pub fn attach_host_window(&mut self, address: &str, key: String) -> Result<HostId, String> {
+		if self.disposable_window() {
+			return Err(String::from("Remote hosts are unavailable in an ephemeral window"));
+		}
 		let spec = parse(address)?;
 		let address = spec.to_string();
 		if let Some(id) = self

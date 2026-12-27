@@ -124,9 +124,19 @@ pub fn main() -> ExitCode {
 	}
 }
 
+/// Where `tern acp` keeps adapters and cached metadata: under
+/// `$TERN_CONFIG_DIR` when overridden (for example inside a disposable
+/// `--ephemeral` window's pane), otherwise [`Dirs::current`].
+pub(super) fn acp_dirs() -> Option<Dirs> {
+	if let Some(config) = stencil_os::user::Env::current().path(crate::settings::CONFIG_DIR_ENV) {
+		return Some(Dirs { agents: config.join("agents"), cache: config.join("acp-cache") });
+	}
+	Dirs::current()
+}
+
 /// `tern acp <id> …`: agent `id`'s chat.
 fn direct(id: &str, chat: Chat) -> ExitCode {
-	let Some(dirs) = Dirs::current() else {
+	let Some(dirs) = acp_dirs() else {
 		stencil_trace::errln!("{}", stencil_i18n::tr!("cli.acp_mod.no_home_directory"));
 		return ExitCode::FAILURE;
 	};
@@ -176,7 +186,7 @@ fn direct(id: &str, chat: Chat) -> ExitCode {
 /// Every agent `tern acp AGENT` takes for this user ([`detect`] under their
 /// settings); none without a home directory. `tern __complete` offers them.
 pub(crate) fn agents() -> Vec<Agent> {
-	let Some(dirs) = Dirs::current() else {
+	let Some(dirs) = acp_dirs() else {
 		return Vec::new();
 	};
 	let path = std::env::var_os("PATH").unwrap_or_default();

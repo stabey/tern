@@ -16,6 +16,7 @@ mod cross_session;
 mod daemon;
 mod dock_ask;
 mod draft;
+mod ephemeral;
 mod files_delete;
 mod files_open_folder;
 mod files_width;
