@@ -1276,6 +1276,38 @@ fn clicking_inline_code_copies_it_but_a_drag_over_it_only_selects() {
 }
 
 #[test]
+fn clicking_a_url_as_inline_code_opens_it_instead_of_copying() {
+	let click = |code: &str, mods: Modifiers| {
+		let mut pane = Pane::new();
+		pane.plain = true;
+		pane.frame(json!([["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+			{"id": "m", "k": "md", "p": {"text": format!("Test `{code}` now.")}},
+		]}]]));
+		pane.sync();
+		pane.view.take();
+		let el = all(&pane, ".md code")[0];
+		pane.click_with(el, mods);
+		pane.sync();
+		pane.view.take()
+	};
+	let plain = Modifiers::default();
+	let alt = Modifiers { alt: true, ..plain };
+	let primary = Modifiers { primary: true, ..plain };
+	let page = "http://localhost:4301/tern#sandbox";
+	for mods in [plain, alt, primary] {
+		assert_eq!(click(page, mods), [Output::Open { target: page.into(), mods }]);
+	}
+	assert_eq!(click("localhost:4301/tern", plain), [Output::Open {
+		target: "http://localhost:4301/tern".into(),
+		mods:   plain,
+	}]);
+	// A command or a pattern around a URL is code to copy.
+	for code in ["curl http://localhost:4301", "http://<host>/tern", "https://"] {
+		assert_eq!(click(code, plain), [Output::Copy { text: code.into(), node: None }]);
+	}
+}
+
+#[test]
 fn a_double_click_runs_the_dblclick_action_without_selecting_a_word() {
 	let mut pane = Pane::new();
 	pane.main(&[json!({"id": "row", "k": "text", "p": {
@@ -16459,6 +16491,51 @@ fn a_link_to_a_file_previews_its_lines_around_the_linked_one() {
 			.any(|out| matches!(out, Output::ReadFile { .. })),
 		"read once"
 	);
+}
+
+#[test]
+fn a_file_hover_highlights_from_the_shebang_even_outside_the_excerpt() {
+	for (path, shebang, body, keyword) in [
+		("deploy", "#!/usr/bin/env bash", "if true; then echo ready; fi", Some("if")),
+		("task.rs", "#!/usr/bin/env bash", "fn main() {}", Some("fn")),
+		("instructions", "#!/bin/unknown", "if true; then echo ready; fi", None),
+	] {
+		let mut pane = Pane::new();
+		pane.main(&[json!({"id": "a", "k": "text", "p": {"spans": [
+			{"t": path, "s": "path", "href": format!("file:///work/{path}#L8")},
+		]}})]);
+		for (id, _) in stats(&mut pane) {
+			pane.view.file_stat(id, tern_surface::FileKind::File);
+		}
+		pane.sync();
+		let link = link_text(&pane, path);
+		point_at_el(&mut pane, link);
+		wait(&mut pane, 400.0);
+		let id = pane
+			.view
+			.take()
+			.into_iter()
+			.find_map(|out| match out {
+				Output::ReadFile { id, .. } => Some(id),
+				_ => None,
+			})
+			.expect("hover reads the file");
+
+		pane
+			.view
+			.file_read(id, Ok(format!("{shebang}\n\n\n\n\n\n\n{body}\n")));
+		pane.sync();
+		stencil_highlight::settle();
+		pane.app.ui.update(pane.now);
+		pane.app.ui.run_callbacks();
+
+		let ui = &pane.app.ui;
+		let linked = all(&pane, ".sf-peek-ln.on .tx");
+		assert_eq!(ui.text_content(linked[0]), body);
+		let tokens = all(&pane, ".sf-peek-ln.on .tk-keyword");
+		let first = tokens.first().map(|&el| ui.text_content(el));
+		assert_eq!(first.as_deref(), keyword, "{path}");
+	}
 }
 
 /// The commit lookups the view asked of the host: each request and hash.
