@@ -972,7 +972,7 @@ impl Session {
 				#[cfg(desktop)]
 				lenses:                 Default::default(),
 				#[cfg(desktop)]
-				clock:                  if ephemeral {
+				clock:                  if headless {
 					Clock::manual()
 				} else {
 					Clock::default()
