@@ -652,7 +652,7 @@ mod tests {
 		// Ordinary window close (no quit review): notebook asks Save/Don't
 		// Save/Cancel.
 		drive_clock(&mut app, nb, 1_000.0);
-		assert!(guard::window_requested(&mut app), "window stays open while asking");
+		assert_eq!(guard::close(&mut app, guard::Target::Window), guard::Closing::Asking);
 		assert!(!under_way(), "ordinary window close has no quit review");
 		assert!(!autosave_armed(&app, nb), "notebook question disarms autosave");
 
@@ -704,7 +704,7 @@ mod tests {
 		let initial2 = std::fs::read_to_string(&path2).expect("initial notebook 2");
 
 		drive_clock(&mut app2, nb2, 1_000.0);
-		assert!(guard::window_requested(&mut app2));
+		assert_eq!(guard::close(&mut app2, guard::Target::Window), guard::Closing::Asking);
 		answer(&mut app2, DONT_SAVE);
 		drive_clock(&mut app2, nb2, 6_500.0);
 		assert_eq!(std::fs::read_to_string(&path2).expect("disk unchanged"), initial2);

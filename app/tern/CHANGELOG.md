@@ -17,6 +17,10 @@ versions (`src/changelog.rs`).
 
 - Each tab remembers its own Files pane width
 
+### Fixed
+
+- Logging out on macOS could stall with unsaved work open, and closing or quitting could autosave a declined notebook or overwrite the Quick Terminal's Drop size
+
 ## 1.0.7
 
 ### Changed
