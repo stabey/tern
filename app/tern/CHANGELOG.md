@@ -15,6 +15,7 @@ versions (`src/changelog.rs`).
 
 ### Added
 
+- **Remote sessions**: find sessions by name across a host's windows in the side tabs or Switch host window…, even after closing its last block here
 - **Your own STUN servers**: Settings › Hosts › Direct connections replaces the built-in ones with yours, or asks none
 
 ### Changed

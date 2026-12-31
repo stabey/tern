@@ -1216,6 +1216,7 @@ impl Daemon {
 				unseen:     stencil_hash::HashMap::default(),
 				checkouts:  stencil_hash::HashMap::default(),
 				every:      0,
+				listing:    SessionListing::default(),
 				order:      Vec::new(),
 				showing:    stencil_hash::HashMap::default(),
 			},
@@ -2913,6 +2914,19 @@ impl Daemon {
 				}
 				self.tell_viewers();
 			},
+			Request::FollowWindowSessions => {
+				if let Some(client) = self.clients.get_mut(&from)
+					&& client.conn.kind.is_window()
+					&& client.conn.version >= wire::WINDOW_SESSIONS_LEVEL
+					&& !client.key.every
+					&& !client.key.closed
+					&& !client.key.listing
+					&& window_key(&client.key.window)
+				{
+					client.key.listing = true;
+					self.tell_window_sessions(Some(from));
+				}
+			},
 			Request::Viewed => {
 				if let Some(client) = self.clients.get_mut(&from) {
 					client.key.viewed = true;
@@ -3660,6 +3674,7 @@ impl Daemon {
 		client.key.every = key.every;
 		client.key.known = key.known;
 		client.key.viewed = version < wire::VIEWERS_LEVEL;
+		client.key.listing = false;
 		// Shown here again, its sessions are no launch's to take; another
 		// machine's mirror leaves them to one.
 		if client.conn.kind == ClientKind::Window && !client.key.every {
@@ -4716,6 +4731,7 @@ const fn request_kind(request: &Request) -> &'static str {
 		Request::Focus => "focus",
 		Request::CloseWindow => "close_window",
 		Request::FollowViewers => "follow_viewers",
+		Request::FollowWindowSessions => "follow_window_sessions",
 		Request::Viewed => "viewed",
 		Request::SessionEnv(_) => "session_env",
 		Request::ListDir { .. } => "list_dir",
