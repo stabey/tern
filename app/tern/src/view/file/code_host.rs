@@ -92,6 +92,8 @@ pub(in crate::view) fn dispatch(app: &mut Tern, id: u64, slot: u32, action: Code
 		CodeAction::Menu { x, y, at } => menu(app, id, x, y, &at),
 		CodeAction::Stage(hunk) => stage(app, id, hunk),
 		CodeAction::SelectionChanged => selection_changed(app, id),
+		CodeAction::SelectionSynced => selection_synced(app, id),
+		CodeAction::Preedit => predict::on_preedit(app, id),
 		CodeAction::Refused => refused(app, id),
 		CodeAction::Feel(f) => feel(app, f),
 		CodeAction::Undoable(what) => undoable(app, id, slot, what),
@@ -100,7 +102,10 @@ pub(in crate::view) fn dispatch(app: &mut Tern, id: u64, slot: u32, action: Code
 		CodeAction::RunTarget(runnable) => run_target(app, id, &runnable),
 		CodeAction::LspHover(point) => lsp::hover::moved(app, id, point),
 		CodeAction::LspTyped(text) => lsp::on_typed(app, id, &text),
-		CodeAction::LspBlur => lsp::dismiss_completion_for(app, id),
+		CodeAction::LspBlur => {
+			lsp::dismiss_completion_for(app, id);
+			predict::on_blur(app, id);
+		},
 		CodeAction::InlineAiSubmit(request) => inline_ai::submit(app, id, slot, request),
 		CodeAction::InlineAiCancel => inline_ai::cancel(app, id, slot),
 		CodeAction::VimEx(cmd) => vim_ex(app, id, cmd),
@@ -118,8 +123,7 @@ pub(in crate::view) fn edited(app: &mut Tern, id: u64, tx: &Transaction) {
 	app.files.client.edit(doc, &tx.changes);
 	predict::on_edited(app, id);
 	nav::remap_doc(app, doc, &tx.changes);
-	// A note is never dirty (its hub saves it by itself).
-	let dirty = app.files.client.dirty(doc);
+	let dirty = events::observe_text(&mut app.files, doc);
 	edited_for_auto_save(app, doc, dirty);
 	let already = app
 		.session
@@ -177,27 +181,29 @@ pub(in crate::view) fn open(app: &mut Tern, id: u64, target: &OpenTarget, mods: 
 				Where::Replace(id)
 			};
 			let open = Open { file, line: *line, col: *col, how };
-			let opened = open_from(app, open, plugins::Origin::Link);
-			// A Markdown file scrolls to the heading its text names once
-			// that arrives; a scene's viewpoint binds once its model view
-			// parsed it.
-			if let (Some(name), Some(block)) = (
-				fragment,
-				opened
-					.block()
-					.and_then(|b| app.session.pane_mut(b))
-					.and_then(Pane::file_mut),
-			) {
-				if block.kind == Kind::Markdown {
-					block.heading = Some(name.clone());
-				} else {
-					block.viewpoint = Some(name.clone());
+			let fragment = fragment.clone();
+			open_linked(app, open, move |app, opened| {
+				// A Markdown file scrolls to the heading its text names once
+				// that arrives; a scene's viewpoint binds once its model view
+				// parsed it.
+				if let (Some(name), Some(block)) = (
+					fragment,
+					opened
+						.block()
+						.and_then(|b| app.session.pane_mut(b))
+						.and_then(Pane::file_mut),
+				) {
+					if block.kind == Kind::Markdown {
+						block.heading = Some(name);
+					} else {
+						block.viewpoint = Some(name);
+					}
+					app.render();
 				}
-				app.render();
-			}
+			});
 		},
 		OpenTarget::Url(url) => {
-			if crate::view::routed_link(app, id, url, mods)
+			if crate::view::routed_link(app, id, url, mods, crate::view::LinkOrigin::InApp)
 				|| (!mods.alt && crate::view::github::route(app, id, url))
 			{
 				return;
@@ -235,11 +241,23 @@ pub(in crate::view) fn toggle_wrap(app: &mut Tern, id: u64) {
 /// Updates heads, widgets, LSP popups, predictions, and view recording after a
 /// selection change in file block `id`.
 pub(in crate::view) fn selection_changed(app: &mut Tern, id: u64) {
+	selection_updated(app, id);
+	predict::on_selection_changed(app, id);
+}
+
+/// Updates selection-dependent UI without cancelling predictions (an edit's
+/// own selection echo or a deferred reveal).
+pub(in crate::view) fn selection_synced(app: &mut Tern, id: u64) {
+	selection_updated(app, id);
+}
+
+/// Updates heads, widgets, LSP popups, and view recording after a selection
+/// change in file block `id`.
+fn selection_updated(app: &mut Tern, id: u64) {
 	crate::view::stage::sync_heads(app);
 	crate::view::widgets::sync(app);
 	lsp::dismiss_completion_for(app, id);
 	lsp::hover::dismiss_for(app, id);
-	predict::on_selection_changed(app, id);
 	record_soon(app);
 }
 
@@ -392,7 +410,7 @@ pub(in crate::view) fn vim_ex(app: &mut Tern, id: u64, cmd: stencil_vim::ExComma
 		},
 		ExCommand::Edit(path) => {
 			if let Some(file) = linked_file(app, id, &path) {
-				open_from(app, Open::new(file, Where::Replace(id)), plugins::Origin::Link);
+				open_linked(app, Open::new(file, Where::Replace(id)), |_, _| {});
 			}
 		},
 		ExCommand::Split { vertical, path } => {
@@ -411,7 +429,9 @@ pub(in crate::view) fn vim_ex(app: &mut Tern, id: u64, cmd: stencil_vim::ExComma
 				} else {
 					Where::Below
 				};
-				super::open(app, Open::new(file, how));
+				look_up(app, file, move |app, file, _| {
+					open_resolved(app, Open::new(file, how), false);
+				});
 			}
 		},
 		ExCommand::SetOption(_) | ExCommand::NoHlSearch => {},

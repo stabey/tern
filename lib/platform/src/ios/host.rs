@@ -543,7 +543,9 @@ impl Host {
 	/// Shows the share sheet (`UIActivityViewController`) for `data`,
 	/// pointing at `anchor` (a popover on iPad).
 	/// [`Event::ShareFinished`](crate::Event::ShareFinished) follows with the
-	/// activity type, or `None` when dismissed.
+	/// activity type, or `None` when dismissed. An activity canceled or failed
+	/// in the sheet sends nothing, and if the sheet closes with it, no event
+	/// ever follows.
 	///
 	/// # Errors
 	/// [`HostError::Failed`] for empty `data`.
@@ -836,6 +838,11 @@ impl Host {
 		self.webviews.set_visible(id, visible);
 	}
 
+	/// Does nothing: this engine opens no popups of its own, every new window
+	/// is the app's ([`WebViewEvent::NewWindow`](crate::WebViewEvent::NewWindow)).
+	#[cfg(feature = "webview")]
+	pub const fn set_webview_popups(&mut self, _id: WebViewId, _on: bool) {}
+
 	/// Loads `url` in web view `id`.
 	#[cfg(feature = "webview")]
 	pub fn webview_navigate(&mut self, id: WebViewId, url: &str) {
@@ -912,6 +919,12 @@ impl Host {
 	/// presents inside the geometry transaction: yes.
 	#[cfg(feature = "webview")]
 	pub const fn webviews_in_step(&self) -> bool {
+		true
+	}
+
+	/// Always `true`: a web view is made at once.
+	#[cfg(feature = "webview")]
+	pub const fn webviews_ready(&self) -> bool {
 		true
 	}
 

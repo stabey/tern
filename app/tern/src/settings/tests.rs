@@ -1,5 +1,45 @@
 use super::*;
 
+/// Save a fixture edited from the file's current contents.
+#[cfg(native)]
+fn write(dir: &Path, changes: Value) -> io::Result<()> {
+	let mut previous = Preferences::from(&Settings::load_from(dir));
+	ui_state::save(dir, previous.update(changes))
+}
+
+#[cfg(native)]
+#[test]
+fn concurrent_writers_keep_both_edits_in_one_section() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join(FILE);
+	std::fs::write(&path, br#"{"hibernate":{"future":7}}"#).unwrap();
+	let mut a = Settings::load_from(dir.path());
+	let mut b = a.clone();
+	let mut first = Preferences::from(&a);
+	let mut second = Preferences::from(&b);
+	a.hibernate.idle_minutes = 90;
+	b.hibernate.visible_idle_minutes = 120;
+	let edits = first.update(a.changes().unwrap());
+	let other = second.update(b.changes().unwrap());
+	let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+	let peer = start.clone();
+	let folder = dir.path().to_owned();
+	let handle = stencil_thread::Builder::new("settings-test", stencil_thread::Qos::User)
+		.spawn(move || {
+			peer.wait();
+			ui_state::save(&folder, other)
+		})
+		.unwrap();
+	start.wait();
+	ui_state::save(dir.path(), edits).unwrap();
+	handle.join().unwrap().unwrap();
+	let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+	assert_eq!(
+		saved["hibernate"],
+		serde_json::json!({"idle_minutes":90,"visible_idle_minutes":120,"future":7})
+	);
+}
+
 #[test]
 fn key_row_preserves_order_and_ignores_unknown_and_duplicate_keys() {
 	let row =
@@ -57,6 +97,7 @@ fn saves_only_values_off_their_defaults() {
 	settings.cursor.glide = 120;
 	settings.sqlite.drop.quoted = false;
 	settings.files.auto_save = AutoSave::AfterDelay(1200);
+	settings.files.wrap_indent = WrapIndentSetting::Same;
 	settings.prompt_parts.icons = Some(false);
 	settings
 		.keybinds
@@ -68,7 +109,7 @@ fn saves_only_values_off_their_defaults() {
 			"font_size": 15,
 			"cursor": {"glide": 120},
 			"sqlite": {"drop": {"quoted": false}},
-			"files": {"auto_save": {"after_delay": 1200}},
+			"files": {"auto_save": {"after_delay": 1200}, "wrap_indent": "same"},
 			"prompt_parts": {"icons": false},
 			"keybinds": {"ctrl+a": "new_tab"},
 		})
@@ -600,19 +641,25 @@ fn the_shell_setting_starts_from_home_after_a_tilde() {
 fn a_first_run_answer_survives_a_save_that_has_not_answered() {
 	let dir = std::env::temp_dir().join(format!("tern-settings-answer-{}", std::process::id()));
 	std::fs::create_dir_all(&dir).expect("dir");
-	std::fs::write(dir.join(FILE), br#"{"agents": {"auto_acp": true}, "font_size": 15}"#)
-		.expect("write");
+	std::fs::write(
+		dir.join(FILE),
+		br#"{"agents": {"auto_acp": true, "feedback_mcp": true}, "font_size": 15}"#,
+	)
+	.expect("write");
 	let mut loaded = Settings::load_from(&dir);
 	assert_eq!(loaded.agents.auto_acp, Some(true));
+	assert!(loaded.agents.drafts_feedback());
 	// A window that loaded before the answer, editing its own font: it has
 	// no answer of its own to save.
 	loaded.agents.auto_acp = None;
+	loaded.agents.feedback_mcp = None;
 	loaded.font_size = 16;
 	write(&dir, loaded.changes().expect("json")).expect("save");
 	let saved: Value =
 		serde_json::from_slice(&std::fs::read(dir.join(FILE)).expect("read")).expect("json");
 	let _ = std::fs::remove_dir_all(&dir);
 	assert_eq!(saved["agents"]["auto_acp"], serde_json::json!(true));
+	assert_eq!(saved["agents"]["feedback_mcp"], serde_json::json!(true));
 	assert_eq!(saved["font_size"], serde_json::json!(16));
 }
 
@@ -684,6 +731,53 @@ fn local_state_migrates_without_moving_preferences_or_unknown_fields() {
 	assert_eq!(json(&state)["future"], 42);
 	assert!(json(&state).get("tabs_width").is_none());
 	assert_eq!(Settings::load_from(dir.path()), settings);
+}
+
+#[cfg(native)]
+#[test]
+fn import_dialog_choices_stay_in_the_state_file() {
+	let dir = tempfile::tempdir().unwrap();
+	let state = br#"{"sqlite":{"dialogs":{"csv_trim":false}}}"#;
+	std::fs::write(dir.path().join("state.json"), state).unwrap();
+	let mut settings = Settings::load_from(dir.path());
+	assert!(!settings.sqlite.dialogs.csv_trim);
+	settings.sqlite.dialogs.csv_header = false;
+	write(dir.path(), settings.changes().unwrap()).unwrap();
+	assert!(!dir.path().join(FILE).exists());
+	assert_eq!(Settings::load_from(dir.path()), settings);
+	// Back at its default, the choice leaves the state file.
+	settings.sqlite.dialogs.csv_trim = true;
+	write(dir.path(), settings.changes().unwrap()).unwrap();
+	let reloaded = Settings::load_from(dir.path());
+	assert!(reloaded.sqlite.dialogs.csv_trim);
+	assert!(!reloaded.sqlite.dialogs.csv_header);
+}
+
+#[test]
+fn toggling_git_changes_returns_to_the_quieter_view_last_used() {
+	use GitChangesSetting::{Full, Gutter, Off};
+
+	let dir = tempfile::tempdir().unwrap();
+	let mut settings = Settings::default();
+	let toggled = |settings: &mut Settings| {
+		settings.files.toggle_git_changes();
+		// Every step survives a restart.
+		write(dir.path(), settings.changes().unwrap()).unwrap();
+		*settings = Settings::load_from(dir.path());
+		settings.files.git_changes
+	};
+	assert_eq!(toggled(&mut settings), Gutter, "nothing quieter was used yet");
+	assert_eq!(toggled(&mut settings), Full);
+	// Chosen in Settings, then left there too.
+	settings.files.set_git_changes(Off);
+	settings.files.set_git_changes(Full);
+	assert_eq!(toggled(&mut settings), Off);
+	assert_eq!(toggled(&mut settings), Full);
+	assert_eq!(toggled(&mut settings), Off);
+	// Written to `settings.json` or by a plugin, past the setter.
+	settings.files.git_changes = Gutter;
+	assert_eq!(toggled(&mut settings), Full);
+	assert_eq!(toggled(&mut settings), Gutter);
 }
 
 #[cfg(unix)]

@@ -171,6 +171,8 @@ struct WindowGeometry {
 	/// Whether the window is maximized (zoomed), as the structure keeps
 	/// it.
 	zoomed:      bool,
+	/// Whether the window is in full screen, as the structure keeps it.
+	full:        bool,
 	/// The size the saved structure opens the window at, until the view
 	/// applies it.
 	open_size:   Option<(u32, u32)>,
@@ -180,6 +182,9 @@ struct WindowGeometry {
 	/// Whether the saved structure opens the window maximized, until the
 	/// view applies it.
 	open_zoomed: bool,
+	/// Whether the saved structure opens the window in full screen, until
+	/// the view applies it.
+	open_full:   bool,
 	/// The smallest size the structure keeps and reopens the window at
 	/// ([`Session::set_min_window`]); `None`: [`MIN_WINDOW`].
 	min_size:    Option<(u32, u32)>,
@@ -197,18 +202,25 @@ impl WindowGeometry {
 	}
 
 	/// The saved structure opens the window at content size `size`, its
-	/// frame's top-left corner at `at`, maximized when `zoomed`, once the
-	/// view applies it ([`Self::take_open`]).
-	const fn opens_at(&mut self, size: Option<(u32, u32)>, at: Option<WindowAnchor>, zoomed: bool) {
+	/// frame's top-left corner at `at`, maximized when `zoomed` and in full
+	/// screen when `full`, once the view applies it ([`Self::take_open`]).
+	const fn opens_at(
+		&mut self,
+		size: Option<(u32, u32)>,
+		at: Option<WindowAnchor>,
+		zoomed: bool,
+		full: bool,
+	) {
 		self.open_size = size;
 		self.open_at = at;
 		self.open_zoomed = zoomed;
+		self.open_full = full;
 	}
 
 	/// Whether the view has yet to apply where the saved structure opens
 	/// the window.
 	const fn opening(&self) -> bool {
-		self.open_size.is_some() || self.open_at.is_some() || self.open_zoomed
+		self.open_size.is_some() || self.open_at.is_some() || self.open_zoomed || self.open_full
 	}
 
 	/// Remembers the window at content size `size`, its frame's top-left
@@ -242,6 +254,7 @@ impl WindowGeometry {
 		let size = self.open_size.take().filter(|&size| self.fits(size));
 		let at = self.open_at.take();
 		let zoomed = std::mem::take(&mut self.open_zoomed);
+		let full = std::mem::take(&mut self.open_full);
 		if size.is_some() {
 			self.size = size;
 		}
@@ -251,7 +264,10 @@ impl WindowGeometry {
 		if zoomed {
 			self.zoomed = true;
 		}
-		Place { size: size.map(|(w, h)| DSize::new(f64::from(w), f64::from(h))), at, zoomed }
+		if full {
+			self.full = true;
+		}
+		Place { size: size.map(|(w, h)| DSize::new(f64::from(w), f64::from(h))), at, zoomed, full }
 	}
 
 	/// The content size the structure keeps: the opening one until the
@@ -275,6 +291,12 @@ impl WindowGeometry {
 	/// Whether the structure keeps the window maximized: it opens or is so.
 	const fn kept_zoomed(&self) -> bool {
 		self.open_zoomed || self.zoomed
+	}
+
+	/// Whether the structure keeps the window in full screen: it opens or is
+	/// so.
+	const fn kept_full(&self) -> bool {
+		self.open_full || self.full
 	}
 }
 
@@ -633,6 +655,11 @@ pub struct Structure {
 	/// launch opens it at its normal bounds, then maximizes it.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub(crate) window_zoomed: bool,
+	/// The window was in full screen (local structure only): the next launch
+	/// opens it at its normal bounds, where it leaves full screen to, then
+	/// enters full screen.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub(crate) window_full:   bool,
 	/// Saved window chrome (local only); absent chrome uses settings defaults.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub(crate) chrome:        Option<crate::settings::WindowChrome>,
@@ -719,8 +746,11 @@ pub struct SavedPane {
 	pub(crate) id:             u64,
 	/// Working directory.
 	pub(crate) cwd:            PathBuf,
-	/// An agent block's command.
+	/// The pane's launch command.
 	pub(crate) command:        Option<String>,
+	/// Older windows treat every command as an agent.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub(crate) no_agent:       bool,
 	/// A browser block's address (`None`: a terminal; older structures
 	/// have no browser blocks).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -882,6 +912,7 @@ impl SavedPane {
 			id,
 			cwd: p.dir.path.clone(),
 			command: p.agent.command.clone(),
+			no_agent: p.agent.no_agent,
 			browser: p.page().map(|w| w.url.clone()),
 			profile: p.page().and_then(|w| match &w.profile {
 				WebProfile::Named(name) => Some(name.clone()),
@@ -954,6 +985,7 @@ impl SavedPane {
 		} else {
 			Pane::new(id, cwd, self.command.clone())
 		};
+		pane.agent.no_agent = self.no_agent;
 		pane.note.clone_from(&self.note);
 		pane.end_on_success = self.end_on_success;
 		if self.plugin.is_some() {
@@ -1197,8 +1229,9 @@ impl Session {
 		}
 	}
 
-	/// Takes a ready welcome without waiting. A Wayland window needs its
-	/// geometry before showing; programs still wait for [`Session::set_wake`].
+	/// Takes a ready welcome without waiting, so the view can restore the
+	/// window's place before showing it. Programs still wait for
+	/// [`Session::set_wake`].
 	#[cfg(native)]
 	pub(crate) fn poll_attach(&mut self) -> bool {
 		let Some(result) = self.attached.connecting.as_ref().and_then(Dial::take) else {
@@ -1701,6 +1734,7 @@ impl Session {
 					structure.window,
 					structure.window_anchor(),
 					structure.window_zoomed,
+					structure.window_full,
 				);
 				if let Some(chrome) = structure.chrome.take() {
 					self.land_window_chrome(chrome);
@@ -2215,6 +2249,7 @@ impl Session {
 			window_at,
 			window_frame_px,
 			window_zoomed: host == LOCAL && self.attached.geometry.kept_zoomed(),
+			window_full: host == LOCAL && self.attached.geometry.kept_full(),
 			chrome: (host == LOCAL).then(|| self.window_chrome.clone()),
 			windows: Vec::new(),
 		}
@@ -2422,7 +2457,16 @@ impl Session {
 			})
 			.collect();
 		self.spaces.splice(at..at, spaces);
-		self.tabs.retain(|t| host_of(t.id) != host);
+		let mut return_focus = HashMap::new();
+		self.tabs.retain(|t| {
+			if host_of(t.id) != host {
+				return true;
+			}
+			if let Some(pane) = t.return_focus {
+				return_focus.insert(t.id, pane);
+			}
+			false
+		});
 		self.files.pins.retain(|&id, _| host_of(id) != host);
 		for t in &s.tabs {
 			if let Some(path) = &t.files {
@@ -2441,8 +2485,9 @@ impl Session {
 			for sheet in &mut sheets {
 				sheet.map_ids(tag);
 			}
+			let id = tag(t.id);
 			Tab {
-				id: tag(t.id),
+				id,
 				space: tag(t.space),
 				name: t.name,
 				color: t.color,
@@ -2454,6 +2499,7 @@ impl Session {
 				sheets,
 				glimpse: None,
 				files_width: t.files_width.map(crate::settings::clamp_files_width),
+				return_focus: return_focus.remove(&id),
 			}
 		}));
 		let closed = self.drop_missing_leaves(host);
@@ -3098,6 +3144,7 @@ impl Session {
 					Update::Plugins { .. } => "plugins",
 					Update::HostSettings { .. } => "host_settings",
 					Update::SharedHosts(_) => "shared_hosts",
+					Update::InputLost => "input_lost",
 					Update::UiFrame { .. } => "plugin_ui",
 					Update::BundledFrame { .. } => "bundled_view",
 					Update::CapAnswer { .. } => "cap_answer",
@@ -3321,6 +3368,12 @@ impl Session {
 				Update::PluginAnswer { ticket, result } => {
 					super::keep_answer(&mut self.plugin.message_answers, host, ticket, result);
 				},
+				Update::InputLost => self.out.toasts.push(Toast {
+					level: ToastLevel::Error,
+					text:  stencil_i18n::tr!("cli.session_attach.input_lost").into_owned(),
+					sub:   String::new(),
+					pane:  None,
+				}),
 				Update::UiFrame { pane, packet } => {
 					match tern_plugins::replica::Frame::decode(&packet) {
 						Ok(frame) => {
@@ -3450,6 +3503,7 @@ impl Session {
 					p.ended = None;
 					p.hibernate_meta = Some(meta);
 					if on_screen && current {
+						daemon.keep_hibernated_mirror(pane);
 						seed(p);
 					} else if on_screen {
 						let queue = p.wake_queue().clone();
@@ -4054,6 +4108,19 @@ impl Session {
 		self.attached.geometry.remember(size, at, zoomed)
 	}
 
+	/// Keeps whether the window is in full screen for the structure: the next
+	/// launch enters it again, from the place [`Session::set_window_place`]
+	/// kept. True when that changed; nothing is kept before the view applied
+	/// the saved structure's ([`Session::take_open_place`]).
+	pub const fn set_window_fullscreen(&mut self, on: bool) -> bool {
+		let geometry = &mut self.attached.geometry;
+		if geometry.opening() || geometry.full == on {
+			return false;
+		}
+		geometry.full = on;
+		true
+	}
+
 	/// Where the saved structure opens the window, once: its content size
 	/// (points) and its anchor, to apply before the window settles on its
 	/// own. No size when the structure kept none or one below
@@ -4062,6 +4129,7 @@ impl Session {
 	/// size and keeps its own from then on. No corner when the structure kept
 	/// none (an older build's): the window opens where the system puts it.
 	/// Zoomed when the window was maximized: the view maximizes it there.
+	/// Full screen when it was: the view enters it from there.
 	pub fn take_open_place(&mut self) -> Place {
 		self.attached.geometry.take_open()
 	}
@@ -4094,6 +4162,8 @@ pub struct Place {
 	pub at:     Option<WindowAnchor>,
 	/// It was maximized (zoomed): `size` and `at` are where it restores to.
 	pub zoomed: bool,
+	/// It was in full screen: `size` and `at` are where it leaves it to.
+	pub full:   bool,
 }
 
 /// Whether stopping its daemon loses nothing of pane `pane`, whose processes
@@ -4264,6 +4334,7 @@ fn restore_pane(
 		// Restored after the daemon crashed: a login shell runs
 		// there now, and ↵ after it exits restarts that.
 		pane.agent.command = None;
+		pane.agent.no_agent = false;
 	}
 	pane.note = saved.note;
 	pane.end_on_success = saved.end_on_success;
@@ -4326,6 +4397,8 @@ fn saved_label(saved: &SavedPane) -> String {
 		"Carly block"
 	} else if saved.chooser {
 		"Block chooser"
+	} else if saved.no_agent {
+		"Terminal block"
 	} else if saved.command.is_some() {
 		"Agent block"
 	} else {

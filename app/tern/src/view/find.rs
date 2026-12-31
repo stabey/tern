@@ -39,6 +39,8 @@
 //! matches` on Linux, `No matches` everywhere); Esc or closing clears the
 //! page's marks.
 
+mod target;
+
 use std::collections::HashMap;
 #[cfg(native)]
 use std::sync::{
@@ -63,6 +65,7 @@ use stencil_webview::call::{WebAnswer, WebCall, WebReport};
 use tern_icons::Icon;
 use tern_surface::find::{self as surface_find, Query};
 
+pub use self::target::{in_scrollback, is_shown, offered, run, toggle};
 #[cfg(native)]
 use super::services::Capability;
 use super::{
@@ -363,7 +366,8 @@ pub fn mount(app: &mut Tern) {
 		FindAction::Toggle(_)
 		| FindAction::Replace(_)
 		| FindAction::SubmitGoto
-		| FindAction::OpenReplace => false,
+		| FindAction::OpenReplace
+		| FindAction::ToggleReplace => false,
 	});
 	#[cfg(native)]
 	ui.on_action::<AsyncSearchAction>(nodes.root, |doc, act| {
@@ -719,13 +723,13 @@ pub fn follow(app: &mut Tern) {
 			.and_then(|h| h.with_grid(ui, |g, ui| g.hit_rect(ui)))
 			.flatten(),
 	};
-	let bar = ui.rect(find.bar().nodes().root).raw();
+	let bar = ui.rect_now(find.bar().nodes().root).raw();
 	// The bar where it sits without the nudge.
 	let top = bar.y - find.nudge;
 	// Where the stage ends: a match too tall to step past (a whole block
 	// running to the foot) keeps the bar home instead of sending it out of
 	// the window.
-	let bounds = ui.rect(stage.root()).raw();
+	let bounds = ui.rect_now(stage.root()).raw();
 	let foot = bounds.y + bounds.h;
 	let wanted = hit.map_or_default(|h| {
 		let across = h.x < bar.x + bar.w && h.x + h.w > bar.x;

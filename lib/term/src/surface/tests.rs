@@ -1364,6 +1364,64 @@ fn images_naming_unheld_blobs_read_the_blob_cache_or_report_them_once() {
 }
 
 #[test]
+fn every_kind_that_draws_blobs_has_them_sought_and_kept() {
+	use stencil_encoding::base64::{Engine as _, STANDARD};
+
+	let bytes = |n: u8| [&b"\x89PNG\r\n\x1a\n "[..], &[n]].concat();
+	let id = |n: u8| super::sha256_hex(&bytes(n));
+	let sorted = |mut ids: Vec<String>| {
+		ids.sort_unstable();
+		ids
+	};
+	let config = Config { surfaces: true, ..Config::default() };
+	let mut s = Screen::with_config(20, 4, config.clone());
+	s.set_surface_env(SurfaceEnv { enabled: true, ..SurfaceEnv::default() });
+	s.feed(&msg("o", &json!({"id": "s1"})));
+	s.feed(&msg(
+		"f",
+		&json!({"sf": "s1", "s": 1, "ops": [
+			["add", "main", "s1", null, {"id": "main", "k": "col", "c": [
+				{"id": "avatar", "k": "avatar", "p": {"blob": id(1)}},
+				{"id": "prompt", "k": "text", "p": {"chatPart": "prompt", "text": "Look"}},
+				{"id": "stack", "k": "avatars", "p": {"items": [{"blob": id(2)}, {"text": "bo"}]}},
+				{"id": "file", "k": "attachment", "p": {"name": "a.png", "blob": id(3)}},
+			]}],
+		]}),
+	));
+	assert_eq!(s.take_missing_blobs(), [id(1), id(2), id(3)]);
+	s.feed(&msg(
+		"f",
+		&json!({"sf": "s1", "s": 2, "ops": [
+			["set", "avatar", {"blob": id(4)}],
+			["set", "stack", {"items": [{"text": "al"}, {"blob": id(5)}]}],
+			["set", "file", {"blob": id(6)}],
+		]}),
+	));
+	assert_eq!(s.take_missing_blobs(), [id(4), id(5), id(6)]);
+
+	// A window attaching now replays the screen, and lacks the same ones.
+	let mut late = Screen::restore(&s.save(), config.clone()).expect("restores");
+	assert_eq!(late.take_missing_blobs(), [id(4), id(5), id(6)]);
+	// So does one paging a frozen transcript in, from its last prompt up.
+	let archive =
+		FrozenSurfaceArchive::from_surface(surface_s1(&s), &HashMap::<String, f32>::new(), 1)
+			.expect("freezes");
+	let chunk = |index| archive.decode_chunk(index).expect("decodes");
+	let mut paged = Screen::with_config(20, 4, config);
+	let key = paged.load_hibernated_surface(&archive.header, &[chunk(1)]);
+	assert_eq!(sorted(paged.take_missing_blobs()), sorted(vec![id(5), id(6)]));
+	assert!(paged.splice_surface_chunk(key, chunk(0)));
+	assert_eq!(paged.take_missing_blobs(), [id(4)]);
+
+	// Held, they count as drawn: replays carry them and eviction spares them.
+	for n in 4..=6 {
+		s.feed(&apc("b", "mime=image/png", STANDARD.encode(bytes(n)).as_bytes()));
+	}
+	let held = s.surface_blobs().into_iter().map(|blob| blob.id).collect();
+	assert_eq!(sorted(held), sorted(vec![id(4), id(5), id(6)]));
+}
+
+#[test]
 fn frames_report_the_files_media_nodes_name_and_restores_none() {
 	let config = Config { surfaces: true, ..Config::default() };
 	let mut s = Screen::with_config(20, 4, config.clone());
@@ -3981,7 +4039,7 @@ fn off_lock_prepared_frame_matches_synchronous_surface_message() {
 					{"id": "med1", "k": "media", "p": {"path": "foo.png", "rev": "HEAD"}},
 					{"id": "t1", "k": "card", "p": {"role": "omp.tool.read", "age": 500}}
 				]}],
-				["add", "child_later", "main", "ed1", {"id": "child_later", "k": "text", "p": {"text": "mid"}}],
+				["add", "child_later", "main", "ed1", {"id": "child_later", "k": "text", "p": {"chatPart": "reply", "text": "mid"}}],
 				// Error precedence: live duplicate ("img1") beats later unknown kind.
 				["add", "bad1", "main", null, {"id": "bad1", "k": "col", "c": [
 					{"id": "img1", "k": "text"},
@@ -4027,6 +4085,8 @@ fn off_lock_prepared_frame_matches_synchronous_surface_message() {
 	assert_eq!(sync_doc.root().subtree_omp_tools(), prep_doc.root().subtree_omp_tools());
 	assert_eq!(sync_doc.root().subtree_images(), prep_doc.root().subtree_images());
 	assert_eq!(sync_doc.root().subtree_content(), prep_doc.root().subtree_content());
+	assert_eq!(sync_doc.chat_last_reply().map(Node::id), Some("child_later"));
+	assert_eq!(prep_doc.chat_last_reply().map(Node::id), Some("child_later"));
 	assert_eq!(sync_s.take_missing_blobs(), prep_s.take_missing_blobs());
 	assert_eq!(sync_s.take_replies(), prep_s.take_replies());
 	let media_events = |s: &mut Screen| {

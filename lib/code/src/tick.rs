@@ -36,7 +36,13 @@ impl CodeView {
 			self.restart_tracker(doc);
 		}
 		self.carets.window = window;
+		let mut dropped = false;
+		if !window && self.has_ghost() {
+			self.drop_ghost_quiet();
+			dropped = true;
+		}
 		let mut relayout = self.fit(ui, doc, now);
+		relayout |= dropped;
 		let changed = self.rows.seen != Some(doc.version);
 		if changed {
 			self.follow(doc);
@@ -92,7 +98,7 @@ impl CodeView {
 			// Col 9`) follow.
 			let root = self.nodes.root;
 			ui.after_for(root, 0.0, move |doc| {
-				doc.emit(root, CodeAction::SelectionChanged);
+				doc.emit(root, CodeAction::SelectionSynced);
 			});
 		}
 		self.step_wheel(ui, doc, now);
@@ -179,7 +185,7 @@ impl CodeView {
 			next,
 			width: self.text.map.width(),
 			tab: self.text.map.tab(),
-			hang: self.text.map.hang(),
+			indent: self.text.map.wrap_indent(),
 			mode: self.text.map.mode(),
 		};
 		self.work.measuring = Some(work::spawn(task, waker));

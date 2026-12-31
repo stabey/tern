@@ -299,7 +299,10 @@ pub enum SystemEvent {
 	/// The share UI of [`System::share`] (or of a
 	/// [`MenuItem::Share`](stencil_platform::MenuItem::Share) row) closed:
 	/// the service that shared (`com.apple.share.Mail.compose`, …; Windows
-	/// and the web report `share`), `None` when canceled or failed.
+	/// and the web report `share`), `None` when canceled or failed. On iOS a
+	/// canceled or failed activity sends nothing, and if the sheet closed with
+	/// it, this event never arrives: free what the share held at the next
+	/// share or launch too.
 	ShareFinished(Option<String>),
 	/// [`System::register_associations`] (`registered`) or
 	/// [`System::unregister_associations`] succeeded.
@@ -608,8 +611,11 @@ pub struct System {
 	accent:            Option<stencil_ui::color::Rgba>,
 	/// The displays at attach or their last change.
 	displays:          Vec<Display>,
-	/// The share UI shown (what it shares, its anchor), until it finishes.
+	/// The share UI shown last (what it shares, its anchor), until no share
+	/// is unanswered.
 	sharing:           Option<(ShareData, Rect)>,
+	/// Shares whose outcome has not arrived.
+	unanswered:        usize,
 	/// The associations are registered (headless state; windows follow the
 	/// results).
 	registered:        bool,
@@ -751,7 +757,8 @@ impl System {
 	}
 
 	/// Shows `path` selected in Finder / File Explorer / the Linux desktop's
-	/// file manager (`stencil_platform::REVEAL` names the action).
+	/// file manager (`stencil_platform::REVEAL` names the action), ordered like
+	/// [`Self::open_url`].
 	pub fn reveal_path(&mut self, path: impl Into<PathBuf>) {
 		self.shell(Call::RevealPath(path.into()));
 	}
@@ -945,7 +952,11 @@ impl System {
 	/// viewport CSS px (= view points), once the current handler returns;
 	/// the outcome arrives as [`SystemEvent::ShareFinished`], a refusal as
 	/// [`SystemEvent::Failed`].
-	pub fn share(&mut self, data: ShareData, anchor: Rect) {
+	///
+	/// Returns how many outcomes of earlier shares arrive before this one's
+	/// (Android answers a share as another replaces it). Always 0 on iOS,
+	/// where an outcome may never arrive.
+	pub fn share(&mut self, data: ShareData, anchor: Rect) -> usize {
 		#[cfg(native)]
 		{
 			let mut entry = share_json(&data);
@@ -954,6 +965,21 @@ impl System {
 		}
 		self.sharing = Some((data.clone(), anchor));
 		self.queue.push(Request::Share(data, anchor));
+		let earlier = if cfg!(target_os = "ios") {
+			0
+		} else {
+			self.unanswered
+		};
+		self.unanswered = earlier + 1;
+		earlier
+	}
+
+	/// A share's outcome arrived.
+	fn share_answered(&mut self) {
+		self.unanswered = self.unanswered.saturating_sub(1);
+		if self.unanswered == 0 {
+			self.sharing = None;
+		}
 	}
 
 	/// Registers the app's URL schemes and file types
@@ -1344,7 +1370,7 @@ impl System {
 					tracing::debug!("system request: share");
 					if let Err(error) = host.share(&data, anchor) {
 						tracing::warn!(%error, "the host failed to share");
-						self.sharing = None;
+						self.share_answered();
 						self
 							.events
 							.push(SystemEvent::Failed { call: Call::Share(data), error });
@@ -1429,8 +1455,8 @@ impl System {
 		self.poll_permissions(host);
 	}
 
-	/// Run shell calls in request order. Reveal and trash still need the host;
-	/// an earlier open must finish before either can act on the same file.
+	/// Run shell calls in request order. Trash still needs the host; an earlier
+	/// open or reveal must finish before it can act on the same file.
 	fn push_shell(&mut self, host: &mut Host, call: Call) {
 		#[cfg(any(target_os = "macos", windows))]
 		if self.shell.busy() {
@@ -1438,15 +1464,16 @@ impl System {
 			return;
 		}
 		tracing::debug!(call = call_kind(&call), "system request: shell call");
+		#[cfg(any(target_os = "macos", windows))]
+		let Some(call) = ({
+			let proxy = host.proxy();
+			self
+				.shell
+				.submit(call, move || proxy.wake(), opening::open, &mut self.events)
+		}) else {
+			return;
+		};
 		let result = match &call {
-			#[cfg(any(target_os = "macos", windows))]
-			Call::OpenUrl(_) | Call::OpenPath(_) | Call::PermissionSettings(_) => {
-				let proxy = host.proxy();
-				self
-					.shell
-					.start(call, move || proxy.wake(), opening::open, &mut self.events);
-				return;
-			},
 			#[cfg(not(any(target_os = "macos", windows)))]
 			Call::OpenUrl(url) => host.open_url(url),
 			#[cfg(not(any(target_os = "macos", windows)))]
@@ -1456,8 +1483,14 @@ impl System {
 				.settings_url()
 				.ok_or(HostError::Unsupported)
 				.and_then(|url| host.open_url(url)),
+			#[cfg(not(any(target_os = "macos", windows)))]
 			Call::RevealPath(path) => host.reveal_path(path),
 			Call::TrashPath(path) => host.trash_path(path),
+			#[cfg(any(target_os = "macos", windows))]
+			Call::OpenUrl(_)
+			| Call::OpenPath(_)
+			| Call::RevealPath(_)
+			| Call::PermissionSettings(_) => unreachable!("the shell worker took it"),
 			// Queued as their own requests, never as shell calls.
 			Call::Notify(_)
 			| Call::RegisterShortcut(_)
@@ -1588,7 +1621,7 @@ impl System {
 		match event {
 			SystemEvent::AccentColor(color) => self.accent = Some(*color),
 			SystemEvent::NotificationClicked { id, .. } => self.posted.retain(|n| n.id != *id),
-			SystemEvent::ShareFinished(_) => self.sharing = None,
+			SystemEvent::ShareFinished(_) => self.share_answered(),
 			SystemEvent::Associations { registered } => self.registered = *registered,
 			_ => {},
 		}

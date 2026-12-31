@@ -7,6 +7,8 @@ use stencil_kit::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use stencil_kit::{Switch, SwitchAction};
+#[cfg(desktop)]
+use stencil_ui::Event;
 use stencil_ui::{Document, Modifiers, NodeId, Tag, ui};
 use tern_icons::Icon;
 
@@ -31,7 +33,7 @@ use crate::{
 };
 
 /// Modifier `pick` alone as this keyboard labels it (`⌘`, `Ctrl`).
-fn modifier(pick: fn(&mut Modifiers) -> &mut bool) -> String {
+pub(super) fn modifier(pick: fn(&mut Modifiers) -> &mut bool) -> String {
 	let mut mods = Modifiers::default();
 	*pick(&mut mods) = true;
 	keymap::modifier_label(mods)
@@ -1210,19 +1212,31 @@ pub fn advanced(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 	}
 
 	let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.pages.diagnostics"));
-	let ctl = actions(
-		doc,
-		prefs,
-		sec,
-		&stencil_i18n::tr!("prefs.pages.logs_and_app_state"),
-		&stencil_i18n::tr!("prefs.pages.each_tern_process_s_log_a_snapshot"),
-	);
+	// A device that runs no shells shares its log and writes no snapshot.
+	let (logs, about) = if super::MOBILE {
+		(
+			stencil_i18n::tr!("core.commands.share_logs"),
+			stencil_i18n::tr!("prefs.pages.tern_s_log_on_this_device_without"),
+		)
+	} else {
+		(
+			stencil_i18n::tr!("prefs.pages.open_logs"),
+			stencil_i18n::tr!("prefs.pages.each_tern_process_s_log_a_snapshot"),
+		)
+	};
+	// The command's own title names the app state, which mobile does not share.
+	let title = if super::MOBILE {
+		logs.to_string()
+	} else {
+		Command::OpenLogs.title()
+	};
+	let ctl = actions(doc, prefs, sec, &stencil_i18n::tr!("prefs.pages.logs_and_app_state"), &about);
 	let btns = doc.create(Tag::Div);
 	doc.append(ctl, btns);
 	ui!(patch doc, btns =>
 		<div class="pf-btns">
-			<button class="btn sm" title={Command::OpenLogs.title()}
-				on:click={|doc: &mut Document, _| crate::view::defer(doc, |app| Command::OpenLogs.run(app))}><i:bug/>{stencil_i18n::tr!("prefs.pages.open_logs")}</button>
+			<button class="btn sm" title={title}
+				on:click={|doc: &mut Document, _| crate::view::defer(doc, |app| Command::OpenLogs.run(app))}><i:bug/>{logs}</button>
 			<button class="btn sm" title={Command::OpenAppData.title()}
 				on:click={|doc: &mut Document, _| crate::view::defer(doc, |app| Command::OpenAppData.run(app))}><i:database/>{stencil_i18n::tr!("prefs.pages.open_app_data")}</button>
 		</div>
@@ -1260,6 +1274,11 @@ pub fn advanced(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 		|s| s.background_profiling,
 		|s, v| s.background_profiling = v,
 	);
+	#[cfg(desktop)]
+	if crate::background_profile::effective(model.settings.background_profiling) {
+		digest_endpoint(doc, prefs, model, sec);
+		super::secret::row(doc, prefs, model, sec, super::secret::Secret::DigestToken);
+	}
 
 	if let Some(dir) = crate::themes::folder() {
 		value(
@@ -1286,6 +1305,31 @@ pub fn advanced(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsMode
 
 	#[cfg(native)]
 	omp_folder(doc, prefs, model, sec);
+}
+
+/// Advanced › Digest endpoint ([`settings::Settings::profile_digest_url`]):
+/// a field marked while it holds something that is no `http(s)` URL.
+#[cfg(desktop)]
+fn digest_endpoint(doc: &mut Document, prefs: kit::Prefs, model: &TernPrefsModel, sec: NodeId) {
+	use crate::background_profile::digest::endpoint;
+
+	let label = tr!("prefs.pages.digest_endpoint");
+	let ctl = row(doc, prefs, sec, &label, &tr!("prefs.pages.digest_endpoint_detail"));
+	let input = doc.create(Tag::Input);
+	doc.append(ctl, input);
+	ui!(patch doc, input =>
+		<input class="pf-in" placeholder="https://example.com/intake" autocomplete="off"
+			spellcheck="false" aria-label={label.into_owned()}
+			on:input={move |doc: &mut Document, ev: &mut Event| {
+				let typed = doc.input_value(ev.current).trim().to_owned();
+				doc.toggle_class(ev.current, "pf-db-bad", !typed.is_empty() && endpoint(&typed).is_none());
+				super::with_model(doc, prefs, |m| m.settings.profile_digest_url = typed);
+				kit::save_soon::<TernPrefsModel>(doc, prefs, At::Client);
+			}}/>
+	);
+	let url = &model.settings.profile_digest_url;
+	doc.set_input_value(input, url);
+	doc.toggle_class(input, "pf-db-bad", !url.is_empty() && endpoint(url).is_none());
 }
 
 /// Advanced › omp folder ([`settings::Settings::omp_dir`]): a field with

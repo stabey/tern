@@ -413,6 +413,11 @@ impl Host {
 		webview::set_visible(&self.shared, id, visible);
 	}
 
+	/// Does nothing: this engine opens no popups of its own, every new window
+	/// is the app's ([`WebViewEvent::NewWindow`](crate::WebViewEvent::NewWindow)).
+	#[cfg(feature = "webview")]
+	pub const fn set_webview_popups(&mut self, _id: WebViewId, _on: bool) {}
+
 	/// Loads `url` in web view `id`.
 	#[cfg(feature = "webview")]
 	pub fn webview_navigate(&mut self, id: WebViewId, url: &str) {
@@ -478,6 +483,12 @@ impl Host {
 	/// yes, their CSS changes render with the page's frame.
 	#[cfg(feature = "webview")]
 	pub const fn webviews_in_step(&self) -> bool {
+		true
+	}
+
+	/// Always `true`: a web view is made at once.
+	#[cfg(feature = "webview")]
+	pub const fn webviews_ready(&self) -> bool {
 		true
 	}
 

@@ -655,11 +655,13 @@ In a card's field: Enter saves, ⇧Enter is a new line, Esc cancels.
 ```html
 <div class="sf sf-doc editing margin" data-id="…" data-role="…">
 	<div class="sf-doc-scroll">
-		<div class="sf-doc-text sf-md" role="document" aria-label="Document">
-			<div class="md">…the editor's Markdown DOM…</div>
+		<div class="sf-doc-flow">
+			<div class="sf-doc-text sf-md" role="document" aria-label="Document">
+				<div class="md">…the editor's Markdown DOM…</div>
+			</div>
+			<div class="sf-doc-hls"><div class="sf-doc-hl active"></div><div class="sf-doc-hl"></div></div>
+			<div class="sf-doc-over"><div class="sf-doc-sel"></div><div class="sf-doc-caret on"></div></div>
 		</div>
-		<div class="sf-doc-hls"><div class="sf-doc-hl active"></div><div class="sf-doc-hl"></div></div>
-		<div class="sf-doc-over"><div class="sf-doc-sel"></div><div class="sf-doc-caret on"></div></div>
 		<div class="sf-doc-margin" role="complementary" aria-label="Comments">
 			<div class="sf-doc-card active" data-id="c1">
 				<div class="sf-doc-note">Why not reuse the cache?</div>
@@ -675,7 +677,7 @@ In a card's field: Enter saves, ⇧Enter is a new line, Esc cancels.
 | Target | Selector |
 | --- | --- |
 | The node, editing, with a margin | `.sf-doc`, `.sf-doc.editing`, `.sf-doc.margin` |
-| The scroller | `.sf-doc-scroll` |
+| The scroller | `.sf-doc-scroll` (wide), `.sf-doc-flow` (narrow) |
 | The text (prose rules of `.sf-md` apply) | `.sf-doc-text`, `.sf-doc-text .md` |
 | Tints | `.sf-doc-hl`, `.sf-doc-hl.active` |
 | Caret, selection, IME composition | `.sf-doc-caret`, `.sf-doc-sel`, `.sf-doc-preedit` |
@@ -923,7 +925,7 @@ Check `supports("shell")`; unsupported hosts can use `code` with `lang = "bash"`
 | `liveOrigin` | Set only when this mount observed actual live execution, never for historical loading; allows a first already-completed snapshot to show its fast-command trail |
 | `stream` | `true` while the command text is still streaming in: its last line is provisional, a caret marks the write head and the preview follows it. Like `md`'s `stream` |
 | `steps` | `true` makes the command a stream selector: every segment with an execution node (`executionNode`, else `node`, else its row's `node`) is a button emitting `select:<that node>`, and hovering one washes every segment of its step. Chips with `expanded` still emit only `expand:<node>`. No details panel and no gutter inspect button; tips, effects and notes are tooltips. The host decides what a selection shows (omp: that step's output) |
-| `focus` | Execution-node keys of the step whose output the host shows now; their segments are tinted and underlined (`.sv-focus`, `aria-current`). A changed `focus` re-marks them even when no row changed |
+| `focus` | Execution-node keys of the step whose output the host shows now; their segments are tinted and underlined (`.sv-focus` on each line's `.sf-shell-step`, `aria-current` on the segments). A changed `focus` re-marks them even when no row changed |
 | `preview` | `{lines}`: clamp the command to that many drawn lines (wrapped lines count) under an Expand button. The window follows a cursor: the write head while `stream`, the playhead while the command runs, the first failed command once it ends, else the top, keeping two lines around it. Scrolled down, it pins the scope heads (`for`, `if`, …) enclosing its first line above itself, the innermost third of its lines at most. Inside a folded tool/card the button opens it; elsewhere it expands in place, then offers "Show less". The switch stays on the first visible line; an open disclosure and the inspector show every line. omp passes `{lines: 6}`, as for a plain command |
 
 **Code and source links.** Normal code clicks and drags perform ordinary text
@@ -1073,7 +1075,10 @@ Producer preferences remain canonical; no local fake playback.
 `.sf-shell-segment.active`, `.sf-shell-trail`, `.sf-shell-playhead`,
 `.sf-shell-node-select`, `.sf-shell-annotations`, `.sf-shell-annotation`,
 `.sf-shell-output`, `.sf-shell-details.open`; step mode: `.sf-shell.sv-steps`,
-`.sv-step[data-exec]`, `.sv-step-hover`, `.sv-focus`. Syntax uses existing `.tk-*` colors.
+`.sf-shell-step` (a line's run of one step), `.sv-step[data-exec]`,
+`.sf-shell-step.sv-step-hover`, `.sf-shell-step.sv-focus`. Syntax uses existing `.tk-*` colors.
+In step mode, a plain line of a command over 32 lines is one text a step (`.sf-shell-row.sv-code`),
+its syntax colors painted by `.sf-shell::highlight(tk-*)` rules rather than `.tk-*` elements.
 
 ### Fixture interactions
 

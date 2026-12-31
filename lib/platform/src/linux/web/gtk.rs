@@ -66,7 +66,7 @@ use super::{
 		store_dir, store_dirs,
 	},
 	glib::{self, AsyncReady, GError, Glib},
-	webkit::{self, Report, View},
+	webkit::{self, LINE_STEP, Report, View, line_step},
 };
 use crate::{
 	PointerButton, WebProxy, WebStore, WebViewSnapshot,
@@ -175,6 +175,15 @@ api! {
 	}
 }
 
+/// WebKitGTK's library, as the loader knows it.
+const LIBRARY: &CStr = c"libwebkit2gtk-4.1.so.0";
+
+/// Loads WebKitGTK's library and reads it from the disk, on any thread and
+/// ahead of [`Engine::load`]; returns whether there is one.
+pub fn preload() -> bool {
+	Library::preload(LIBRARY)
+}
+
 /// `g_object_new`.
 type ObjectNew = unsafe extern "C" fn(usize, *const c_char, ...) -> *mut c_void;
 /// `g_object_get`.
@@ -253,9 +262,6 @@ mod mask {
 const SCROLL_SMOOTH: c_int = 4;
 /// `GDK_SOURCE_MOUSE`.
 const SOURCE_MOUSE: c_int = 0;
-/// WebKit's line step (`Scrollbar::pixelsPerLineStep`): view px of one
-/// wheel tick.
-const LINE_STEP: f64 = 40.0;
 /// `GDK_NOTIFY_NONLINEAR`.
 const NOTIFY_NONLINEAR: c_int = 3;
 /// `CAIRO_SURFACE_TYPE_IMAGE`.
@@ -456,8 +462,8 @@ impl Engine {
 	/// `display`'s server; fails when the library is missing or the display
 	/// does not open.
 	pub fn load(display: Display) -> Result<Self, String> {
-		let lib =
-			Library::open(&[c"libwebkit2gtk-4.1.so.0"]).ok_or("libwebkit2gtk-4.1.so.0 not found")?;
+		let lib = Library::open(&[LIBRARY])
+			.ok_or_else(|| format!("{} not found", LIBRARY.to_string_lossy()))?;
 		let gtk = Gtk::load(lib)?;
 		let webkit = webkit::Api::load(lib)?;
 		let new = lib.symbol(c"g_object_new").ok_or("missing g_object_new")?;
@@ -1634,14 +1640,13 @@ fn view_layout(width: u32, height: u32, scale: f64, factor: f64) -> (f64, f64, f
 /// The smooth-scroll delta (wheel ticks) that WebKitGTK turns into `px`
 /// view px of travel along an axis `view` px long: it scales each tick by
 /// a line step, [`LINE_STEP`] before 2.42 and for precise devices, since
-/// then a mouse's `view^(2/3)` in whole px (`view_steps`).
+/// then a mouse's [`line_step`] (`view_steps`).
 fn wheel_ticks(px: f64, view: f64, view_steps: bool) -> f64 {
-	let step = if view_steps && view >= 1.0 {
-		view.trunc().powf(2.0 / 3.0).trunc()
+	px / if view_steps {
+		line_step(view)
 	} else {
 		LINE_STEP
-	};
-	px / step
+	}
 }
 
 /// The window's `damage-event`: the page drew into the offscreen surface.

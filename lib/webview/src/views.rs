@@ -237,6 +237,8 @@ struct Live {
 	addresses: Option<WebAddresses>,
 	/// What its page needs of the engine (its slot's when it was made).
 	needs:     WebNeeds,
+	/// Its page may open popups (as pushed).
+	popups:    bool,
 	/// Whether it shows (as pushed).
 	shown:     bool,
 	/// Its look as pushed (meaningful once it showed).
@@ -310,6 +312,9 @@ pub struct Views {
 	live:       Vec<Live>,
 	/// Elements whose view was made since [`Self::take_opened`].
 	opened:     Vec<NodeId>,
+	/// Elements with an address whose view the host cannot make yet
+	/// ([`Host::webviews_ready`]), as of the last [`Self::sync`].
+	waiting:    Vec<NodeId>,
 	/// Calls handed to a view whose answer is still to come: the view, its
 	/// element, the call's id.
 	awaited:    Vec<(WebViewId, NodeId, u64)>,
@@ -338,8 +343,9 @@ pub struct Views {
 impl Views {
 	/// Brings the host's web views in step with `doc`'s slots, geometry
 	/// aside ([`Self::stage`]): creates views once a slot has an address
-	/// (hidden until the next frame places them; the slot says whether its
-	/// view takes stills, [`WebSlot::stills`](crate::WebSlot::stills)),
+	/// and the host is ready ([`Self::waiting`] until then; hidden until the
+	/// next frame places them; the slot says whether its view takes stills,
+	/// [`WebSlot::stills`](crate::WebSlot::stills)),
 	/// loads re-pointed addresses, passes on history, focus, snapshot and
 	/// Web Inspector requests ([`Self::take_inspectors`]), destroys the
 	/// views of slots
@@ -391,9 +397,18 @@ impl Views {
 			doc.set_web_stand_in(node, false);
 		}
 		let mut placing = false;
+		self.waiting.clear();
 		for at in 0..doc.native_slots().len() {
 			let node = doc.native_slots()[at].node;
-			if doc.web_slot(node).is_none() {
+			let Some(slot) = doc.web_slot(node) else {
+				continue;
+			};
+			// Its requests stay the slot's for the sync that makes the view.
+			if !slot.url.is_empty()
+				&& self.live.iter().all(|l| l.node != node)
+				&& !host.webviews_ready()
+			{
+				self.waiting.push(node);
 				continue;
 			}
 			let requests = doc.take_web_requests(node);
@@ -402,6 +417,12 @@ impl Views {
 			};
 			match self.live.iter_mut().find(|l| l.node == node) {
 				Some(live) => {
+					// Not part of its look, which waits for the page to show: a
+					// tab out of sight can ask for a popup too.
+					if slot.popups != live.popups {
+						live.popups = slot.popups;
+						host.set_webview_popups(live.id, slot.popups);
+					}
 					if live.release_offstage(slot, host.webview_suspends(live.id)) {
 						// Hide before unmuting and leaving offstage mode, so a
 						// released page never restarts presentation in between.
@@ -457,6 +478,7 @@ impl Views {
 						"created a web view"
 					);
 					host.set_webview_visible(id, false);
+					host.set_webview_popups(id, slot.popups);
 					self.opened.push(node);
 					// It loads fresh (history commands were for no page), with
 					// the focus asked for before it existed.
@@ -497,6 +519,7 @@ impl Views {
 						proxy: slot.proxy.clone(),
 						addresses: slot.addresses.clone(),
 						needs: slot.needs,
+						popups: slot.popups,
 						shown: false,
 						next: look.clone(),
 						look,
@@ -754,6 +777,12 @@ impl Views {
 		self.live.iter().find(|l| l.node == node).map(|l| l.id)
 	}
 
+	/// The elements whose view waits for the host to be ready to make it:
+	/// calls to their pages wait too.
+	pub fn waiting(&self) -> &[NodeId] {
+		&self.waiting
+	}
+
 	/// The elements whose native view [`Self::sync`] made since the last
 	/// call, oldest first.
 	pub fn take_opened(&mut self) -> Vec<NodeId> {
@@ -887,6 +916,7 @@ mod tests {
 			proxy: None,
 			addresses: None,
 			needs: WebNeeds::Basic,
+			popups: false,
 			shown: true,
 			next: look.clone(),
 			look,

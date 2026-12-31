@@ -776,6 +776,9 @@ fn sync_key_state(app: &mut Tern) {
 /// Computes and stores rows for `query` before [`PaletteHandle::relist`] /
 /// [`PaletteHandle::open`] / [`PaletteHandle::set_query`].
 fn prepare_source(app: &mut Tern, query: &str) {
+	if app.palette.scope == Scope::Hosts {
+		super::hosts::sync_saved(app);
+	}
 	let hits = ranked(app, query.trim());
 	// Running with nothing to list says why, rather than that a query missed.
 	if app.palette.scope == Scope::Running {
@@ -2035,6 +2038,12 @@ fn command_items(app: &Tern, query: &str) -> Vec<Item> {
 				.filter(|h| s.named(h))
 				.map_or_default(|h| h.name.clone()),
 			Command::Tabs(tabs) if tabs == s.settings.tabs => {
+				stencil_i18n::tr!("core.palette.current").into_owned()
+			},
+			Command::GroupTabs(by) if by == s.settings.tab_grouping => {
+				stencil_i18n::tr!("core.palette.current").into_owned()
+			},
+			Command::SortTabs(by) if by == s.settings.tab_sorting => {
 				stencil_i18n::tr!("core.palette.current").into_owned()
 			},
 			Command::InterfaceStyle => format!(

@@ -95,7 +95,6 @@ use std::{
 	any::Any,
 	borrow::Cow,
 	cell::{Cell, RefCell},
-	fmt::Write as _,
 	hash::{Hash, Hasher},
 	ops::Range,
 	panic::{AssertUnwindSafe, catch_unwind},
@@ -147,6 +146,7 @@ mod acts;
 mod blocks;
 mod composer;
 mod cx;
+mod dialog;
 mod editing;
 mod fit;
 mod isolate;
@@ -845,6 +845,17 @@ pub enum Output {
 		target: String,
 		/// The modifiers held (none for a menu's `open`).
 		mods:   Modifiers,
+	},
+	/// Open a file path detected in a command's raw terminal output.
+	OpenOutputPath {
+		/// The directory captured for the command, if the shell reported one.
+		cwd:   Option<String>,
+		/// The paths to check, in order of preference.
+		paths: stencil_termview::mini::OutputPaths,
+		/// The modifiers the click held.
+		mods:  Modifiers,
+		/// The mini terminal that owns the click.
+		owner: NodeId,
 	},
 	/// Show this commit in the host's git view (a click on an `md` commit
 	/// chip, `` `f474651040` ``): a hash as written, possibly abbreviated,
@@ -1992,6 +2003,8 @@ pub(crate) struct Composer {
 	bar_chips:      (Option<EpochId>, BarChips),
 	/// Their copy in an open ask ([`sync_ask_bar`]), while drawn.
 	ask_bar:        Option<AskBar>,
+	/// The question docked over the composer ([`dialog::sync_ask`]).
+	ask:            dialog::DockedAsk,
 	/// What gave way in the composer bar at its last fit ([`crate::bar`]).
 	pub(crate) bar: crate::bar::Bar,
 	/// The composer folding and unfolding with focus ([`ComposerFold`]).
@@ -2083,6 +2096,8 @@ pub struct Transcript {
 	pub folds:                HashMap<String, fold::Head>,
 	/// `main`: the work fold's ordered run boundaries for a suffix rescan.
 	pub(crate) fold_scan:     fold::Scan,
+	/// The lines each tool the fold has read changed, nested tools' too.
+	pub(crate) fold_stats:    fold::Stats,
 	/// Run keys added, changed, redrawn or removed before placement.
 	pub(crate) fold_touched:  HashSet<String>,
 	/// `main`: which fold run owns each block and decoration anchor.
@@ -2158,6 +2173,33 @@ impl Scrolling {
 	}
 }
 
+/// Input already delivered to a waking prompt, in delivery order.
+pub struct Replay {
+	/// The prompt revision the replacement was sent against.
+	pub epoch:  EpochId,
+	/// The live editor.
+	pub node:   String,
+	/// The edited draft, or no draft after a submission.
+	pub text:   Option<String>,
+	/// The byte offset into the draft.
+	pub cursor: usize,
+	/// Plain-text writes after the replacement, each echoed separately.
+	pub typed:  Vec<String>,
+}
+
+/// The top of a chat transcript. A program may number its blocks by
+/// position and leave out transient notices when it redraws.
+pub struct Reading {
+	id:        String,
+	epoch:     EpochId,
+	index:     usize,
+	kind:      Kind,
+	text:      String,
+	neighbors: [Option<u64>; 2],
+	offset:    f32,
+	element:   NodeId,
+}
+
 /// Keyboard focus and the editors the host's text input draws into.
 #[derive(Default)]
 pub struct Editing {
@@ -2165,6 +2207,8 @@ pub struct Editing {
 	layered: RefCell<Derived<bool>>,
 	/// Focused node drawn.
 	pub focus: Option<String>,
+	/// A waking program's prompt while its host still holds the edit.
+	pub(crate) queued: Option<Box<(String, kinds::editing::Echo)>>,
 	/// The focus moved to a node since the last fit, which brings it into
 	/// view ([`reveal_focus`]).
 	focus_moved: bool,

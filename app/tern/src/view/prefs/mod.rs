@@ -78,6 +78,8 @@ mod phone;
 mod plugins;
 mod prompt;
 mod remote;
+#[cfg(desktop)]
+mod secret;
 mod segments;
 #[cfg(any(target_os = "android", test))]
 mod user_fonts;
@@ -393,6 +395,9 @@ pub(super) struct HostSnapshot {
 	pub(super) update_status:  Option<crate::view::hosts::update::Status>,
 	#[cfg(desktop)]
 	pub(super) update_offered: Option<crate::daemon::remote::Upgrade>,
+	/// Its ports forwarded for the default browser.
+	#[cfg(desktop)]
+	pub(super) forwards:       Vec<crate::daemon::remote::ForwardedPort>,
 }
 
 /// Snapshot of a theme catalog look stored in [`TernPrefsModel`].
@@ -505,12 +510,12 @@ pub struct TernPrefsModel {
 	/// Agent discovery revision for rebuild key.
 	#[cfg(desktop)]
 	pub(super) agents_rev: u64,
-	/// Whether the E2B API key is saved in keychain.
-	#[cfg(cloud)]
-	pub(super) api_key_saved: Option<bool>,
-	/// Whether an E2B API key keychain operation is running.
-	#[cfg(cloud)]
-	pub(super) api_key_busy: bool,
+	/// Local microphone and speaker choices for Live voice.
+	#[cfg(desktop)]
+	voice: agents::VoiceDevices,
+	/// Which of the secrets the pages edit are saved.
+	#[cfg(desktop)]
+	pub(super) secrets: secret::Statuses,
 	/// Scheduled task disclosures and inline editor state.
 	carly: carly::TaskPrefs,
 	/// Whether Carly thinks on this machine.
@@ -684,19 +689,19 @@ pub struct Prefs {
 	/// The Appearance page's running Import theme.
 	#[cfg(desktop)]
 	theme_import:     appearance::ThemeImport,
-	/// Whether the Hosts › Cloud section's self-hosted API key is saved.
+	/// The secrets the pages edit.
 	#[cfg(desktop)]
-	api_key:          hosts::ApiKey,
+	secrets:          secret::Secrets,
 	/// Stable suggest callback for [`PrefsPolicy`].
 	suggest:          Option<Rc<dyn Fn(&str, &str) -> Vec<String>>>,
 }
 
-/// Reports a finished Plugins › Install… and applies a finished Hosts ›
-/// Cloud API key read, store or clear (`Tern::poll`).
+/// Reports a finished Plugins › Install… and applies a finished secret read,
+/// store or clear (`Tern::poll`).
 #[cfg(desktop)]
 pub fn poll(app: &mut Tern) {
 	plugins::poll(app);
-	hosts::poll(app);
+	secret::poll(app);
 	appearance::poll(app);
 }
 
@@ -709,10 +714,12 @@ fn discrete(settings: &Settings) -> Settings {
 		agent_command: String::new(),
 		start_folder: String::new(),
 		omp_dir: String::new(),
+		profile_digest_url: String::new(),
 		font_family: String::new(),
 		font_family_bold: String::new(),
 		font_family_italic: String::new(),
 		font_family_bold_italic: String::new(),
+		stun_servers: settings.stun_servers.as_ref().map(|_| Vec::new()),
 		code_font: String::new(),
 		ui_font: String::new(),
 		program_icons: std::collections::BTreeMap::new(),
@@ -909,6 +916,9 @@ impl PrefsModel for TernPrefsModel {
 			let plugins = old.plugins != next.plugins
 				|| old.plugins_disabled != next.plugins_disabled
 				|| old.plugin_grants != next.plugin_grants;
+			let predictions = old.files.edit_predictions != next.files.edit_predictions
+				|| old.files.edit_prediction_endpoint != next.files.edit_prediction_endpoint
+				|| old.files.edit_prediction_model != next.files.edit_prediction_model;
 			let delay =
 				|s: &Settings| matches!(s.files.auto_save, crate::settings::AutoSave::AfterDelay(_));
 			#[cfg(desktop)]
@@ -924,7 +934,9 @@ impl PrefsModel for TernPrefsModel {
 				|| old.lsp.enabled != next.lsp.enabled
 				|| old.files.math_input != next.files.math_input
 				|| old.hibernate.enabled != next.hibernate.enabled
-				|| old.renderer != next.renderer;
+				|| old.renderer != next.renderer
+				|| old.stun_servers.is_some() != next.stun_servers.is_some()
+				|| old.tabs != next.tabs;
 			let old_chrome = old.window_chrome();
 			let new_chrome = next.window_chrome();
 			app.session.settings = next;
@@ -936,6 +948,9 @@ impl PrefsModel for TernPrefsModel {
 			if plugins {
 				app.session.reload_plugins();
 				crate::plugins::reload(app);
+			}
+			if predictions {
+				super::file::predict::settings_changed(app);
 			}
 			// Keyboard rows read the live keymap, not just the edited preset.
 			if rebuild {
@@ -1019,6 +1034,10 @@ impl PrefsModel for TernPrefsModel {
 
 	fn showing(&mut self, doc: &mut Document, page: Page) {
 		self.host = None;
+		#[cfg(desktop)]
+		if page != Page::Agents {
+			self.voice.leave();
+		}
 		if page == Page::Appearance {
 			// Each visit starts on the wanted appearance's looks.
 			self.theme_slot = None;
@@ -1065,6 +1084,8 @@ impl PrefsModel for TernPrefsModel {
 
 	fn closed(&mut self, doc: &mut Document) {
 		self.peek = Peek::default();
+		#[cfg(desktop)]
+		self.voice.leave();
 		sync_look_values(doc, self.prefs(), self.phone, false, false);
 		self.host = None;
 		let was_preview = self.preview.take().is_some();
@@ -1115,6 +1136,11 @@ fn sync_from_app(app: &mut Tern, force_git: bool) {
 			update_status: super::hosts::update::status(app, h.id),
 			#[cfg(desktop)]
 			update_offered: super::hosts::update::offered(app, h.id),
+			#[cfg(desktop)]
+			forwards: h
+				.link
+				.client()
+				.map_or_default(crate::daemon::client::Client::forwarded_ports),
 		})
 		.collect();
 	let ssh_suggestions = if stacked {
@@ -1239,11 +1265,9 @@ fn sync_from_app(app: &mut Tern, force_git: bool) {
 		m.agents_jobs = agents_jobs;
 		m.agents_rev = app.session.agents.rev();
 	}
-	#[cfg(cloud)]
+	#[cfg(desktop)]
 	{
-		let (saved, busy) = app.prefs.api_key.status();
-		m.api_key_saved = saved;
-		m.api_key_busy = busy;
+		m.secrets = app.prefs.secrets.statuses();
 	}
 	m.carly_thinks_here = super::carly::thinks_here(app);
 	m.carly_rows = carly_rows;
@@ -1769,6 +1793,11 @@ fn present(app: &mut Tern) {
 	});
 	sync_look(&mut app.ui, kit);
 	kit::sync(&mut app.ui, kit);
+	#[cfg(desktop)]
+	if open && !kit.query(&app.ui).is_empty() {
+		// Search builds every page before filtering, then reuses those rows.
+		app.prefs.model.borrow_mut().voice.search(&mut app.ui, kit);
+	}
 	if let Some((scroll, top)) = rescroll {
 		app.ui.scroll_to(scroll, 0.0, top, ScrollBehavior::Instant);
 		let focused = app

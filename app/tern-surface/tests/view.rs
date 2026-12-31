@@ -24,7 +24,7 @@ use tern_surface::{
 	view::{DESIGN_FONT, TAB_WIDTH, View},
 };
 
-use crate::support::{Pane, apc};
+use crate::support::{Pane, apc, image_blob};
 
 #[test]
 fn phone_select_text_closes_on_the_first_outside_touch() {
@@ -816,6 +816,52 @@ fn consecutive_thoughts_read_as_one_disclosure() {
 }
 
 #[test]
+fn a_thought_chain_hides_only_the_messages_it_fills_and_keeps_its_label_as_it_grows() {
+	let thought = |id: &str| {
+		json!({"id": id, "k": "section", "p": {"role": "omp.thinking", "head": format!("{id}/head"),
+			"collapsible": true, "collapsed": true, "took": 1000}, "c": [
+			{"id": format!("{id}/head"), "k": "text", "p": {"text": "Thought for 1s"}},
+			{"id": format!("{id}/body"), "k": "md", "p": {"text": "Reasoning."}},
+		]})
+	};
+	let words = |id: &str| json!({"id": id, "k": "md", "p": {"text": "Words."}});
+	let reply = |id: &str, kids: Value| json!({"id": id, "k": "col", "p": {"role": "omp.assistant"}, "c": kids});
+	let mut pane = Pane::new();
+	pane.main(&[
+		reply("a", json!([words("a.t"), thought("a.k0"), thought("a.k1")])),
+		reply("b", json!([thought("b.k0"), thought("b.k1")])),
+		reply("c", json!([thought("c.k0"), words("c.t")])),
+	]);
+	let marked = |pane: &Pane, class: &str| {
+		["a", "b", "c", "d"]
+			.into_iter()
+			.filter(|id| {
+				pane
+					.el(id)
+					.is_some_and(|el| pane.app.ui.has_class(el, class))
+			})
+			.collect::<Vec<_>>()
+	};
+	let lead = pane.el("a.k0").expect("lead drawn");
+	assert_eq!(pane.shown_head(lead), "Thought for 5s");
+	assert_eq!(marked(&pane, "sf-thought-gone"), ["b"], "only a message of followers alone hides");
+	let head = pane.child(lead, "sf-section-head");
+	pane.click(head);
+	pane.sync();
+	assert_eq!(marked(&pane, "sf-thought-tail"), ["b", "c"], "the lead's own message is no tail");
+	assert_eq!(marked(&pane, "sf-thought-gone"), [""; 0], "an open chain hides nothing");
+
+	// The chain grows into another message: its label's element stays.
+	let sum = all(&pane, ".sf-thought-sum");
+	let grown = reply("d", json!([thought("d.k0")]));
+	pane.frame(json!([["del", "c.t"], ["add", "d", "main", null, grown]]));
+	pane.sync();
+	assert_eq!(pane.shown_head(lead), "Thought for 6s");
+	assert_eq!(all(&pane, ".sf-thought-sum"), sum, "a lead kept keeps its label");
+	assert_eq!(marked(&pane, "sf-thought-tail"), ["b", "c", "d"]);
+}
+
+#[test]
 fn a_hovered_thought_copies_its_text_without_its_head() {
 	for expand in [false, true] {
 		let mut pane = Pane::new();
@@ -1449,21 +1495,6 @@ fn console_thinking_stays_whole_then_folds_and_reopens() {
 			.computed
 			.is(Property::Visibility, Keyword::Visible)
 	);
-}
-
-/// Real bytes sent through the protocol's blob verb, and the id (their
-/// sha256) Tern names them by.
-fn image_blob(bytes: &[u8], mime: &str) -> (String, Vec<u8>) {
-	use sha2::{Digest as _, Sha256};
-	use stencil_encoding::{
-		base64::{Engine as _, STANDARD},
-		hex,
-	};
-
-	let id = hex::encode(&Sha256::digest(bytes));
-	let data = STANDARD.encode(bytes);
-	let wire = format!("\x1b_tsp;b;mime={mime};{data}\x1b\\").into_bytes();
-	(id, wire)
 }
 
 /// A real PNG with the requested dimensions.
@@ -2923,13 +2954,14 @@ fn shell_steps_select_execution_nodes_mark_hover_and_focus_without_details() {
 	assert_eq!(attr(&pane, name, "role").as_deref(), Some("button"));
 	assert_eq!(attr(&pane, name, "tabindex").as_deref(), Some("0"));
 	assert_eq!(attr(&pane, flags, "tabindex").as_deref(), Some("-1"), "one tab stop per step");
-	// Every segment of step `exec` has `class` (`Some(true)`), none has it
-	// (`Some(false)`), or some do.
+	// Every segment of step `exec` is in a run with `class` (`Some(true)`),
+	// none is (`Some(false)`), or some are.
 	let marked = |pane: &Pane, exec: &str, class: &str| {
 		let els = step(pane, exec);
 		let on = els
 			.iter()
-			.filter(|el| pane.app.ui.has_class(**el, class))
+			.filter_map(|el| pane.app.ui.parent(*el))
+			.filter(|run| pane.app.ui.has_class(*run, class))
 			.count();
 		(on == els.len() || on == 0).then_some(on > 0)
 	};
@@ -2973,6 +3005,287 @@ fn shell_steps_select_execution_nodes_mark_hover_and_focus_without_details() {
 	pane.sync();
 	assert_eq!(marked(&pane, "0:0:31", "sv-focus"), Some(true));
 	assert_eq!(marked(&pane, "0:0:32", "sv-focus"), Some(false));
+	assert_eq!(attr(&pane, name, "aria-current").as_deref(), Some("true"));
+}
+
+/// The presentation of a script of `lines` lines, each its own command, and
+/// the lines.
+fn long_shell(lines: usize) -> (Value, Vec<String>) {
+	let lines: Vec<String> = (0..lines).map(|i| format!("echo line {i}")).collect();
+	let rows: Vec<(u64, &str)> = lines.iter().map(|l| (0, l.as_str())).collect();
+	let mut presentation = shell_presentation(1);
+	presentation["preferences"]["split"] = json!(false);
+	presentation["original"] = json!([]);
+	presentation["rows"] = shell_rows(&rows);
+	for (i, row) in presentation["rows"]
+		.as_array_mut()
+		.expect("rows")
+		.iter_mut()
+		.enumerate()
+	{
+		row["node"] = json!(format!("n{i}"));
+	}
+	(presentation, lines)
+}
+
+/// A pane 600 px tall whose `main` is a shell command drawing `presentation`
+/// in step mode under a 6-line preview.
+fn long_shell_pane(presentation: &Value) -> Pane {
+	let mut pane = Pane::new();
+	pane.clip(600.0);
+	pane.main(&[json!({"id": "cmd", "k": "shell", "p": {
+		"presentation": presentation, "steps": true, "preview": {"lines": 6},
+	}})]);
+	pane.sync();
+	pane
+}
+
+/// Scrolls `pane`'s host to `y` and draws the frame.
+fn scroll_host(pane: &mut Pane, y: f32) {
+	let host = pane.host;
+	pane.app.ui.scroll_to(host, 0.0, y, ScrollBehavior::Instant);
+	pane.sync();
+}
+
+#[test]
+fn a_long_shell_command_expands_and_scrolls_at_the_cost_of_a_screen() {
+	// The boxes laid out by expanding, a small scroll and a jump to the end.
+	let costs = |lines: usize| {
+		let mut pane = long_shell_pane(&long_shell(lines).0);
+		let mut laid = Vec::new();
+		let _ = pane.app.ui.take_flush_times();
+		pane.click(with_class(&pane, "sf-shell-more")[0]);
+		pane.sync();
+		laid.push(pane.app.ui.take_flush_times().laid_out);
+		let root = pane.el("cmd").expect("shell");
+		assert!(!pane.app.ui.has_class(root, "clamped"), "expanded");
+		let line = pane
+			.app
+			.ui
+			.rect(with_class(&pane, "sf-shell-row")[0])
+			.raw()
+			.h;
+		let height = pane.app.ui.rect(root).raw().h;
+		#[expect(clippy::cast_precision_loss, reason = "a small line count")]
+		let whole = lines as f32 * line;
+		assert!(height >= whole, "the lines not laid out keep their place: {height} < {whole}");
+		for y in [40.0, pane.app.ui.max_scroll(pane.host)[1]] {
+			scroll_host(&mut pane, y);
+			laid.push(pane.app.ui.take_flush_times().laid_out);
+		}
+		laid
+	};
+	let (short, long) = (costs(400), costs(4000));
+	for (short, long) in short.iter().zip(&long) {
+		// A long list of groups costs a little; their lines nothing.
+		assert!(*long < short + 400, "grew with the script: {short} to {long}");
+	}
+}
+
+#[test]
+fn a_long_shell_command_copies_and_presses_lines_never_seen() {
+	let (presentation, lines) = long_shell(600);
+	let mut pane = long_shell_pane(&presentation);
+	pane.click(with_class(&pane, "sf-shell-more")[0]);
+	pane.sync();
+	let rows = with_class(&pane, "sf-shell-row");
+	let end = pane.app.ui.max_scroll(pane.host)[1];
+
+	// From the end of the last line up to the first.
+	scroll_host(&mut pane, end);
+	let rect = pane.app.ui.rect(rows[599]).raw();
+	pane.press(Vec2::new(rect.max().x - 1.0, rect.center().y), 1);
+	scroll_host(&mut pane, 0.0);
+	let first = pane.app.ui.rect(rows[0]).raw();
+	let start = Vec2::new(first.x, first.center().y);
+	pane.move_to(start);
+	pane.release(start);
+	let copied = stencil_ui::input::selection_text(&pane.app.ui);
+	assert_eq!(copied.trim_end(), lines.join("\n"));
+	pane.press(start, 1);
+	pane.release(start);
+
+	scroll_host(&mut pane, end);
+	pane.events();
+	pane.click(all(&pane, "[data-row='visual/r599'] .sv-step")[0]);
+	let events = pane.events();
+	assert!(
+		events
+			.iter()
+			.any(|e| e["act"] == "shell-viz" && e["value"] == "select:n599"),
+		"{events:?}"
+	);
+}
+
+/// What `el` looks like.
+fn pixels(pane: &mut Pane, el: NodeId) -> Vec<stencil_ui::color::Rgba8> {
+	let gpu = gfx::Gpu::new().expect("GPU");
+	let mut renderer = gfx::Renderer::new(&gpu);
+	let rect = pane.app.ui.rect(el).raw();
+	let size = pane.app.ui.viewport;
+	let (scene, fonts) = pane.app.ui.frame(&gpu, &mut renderer);
+	let (w, h) = (size.w as u32, size.h as u32);
+	let white = stencil_ui::color::Rgba::WHITE;
+	let image = renderer.render_to_image(&gpu, scene, fonts, w, h, 1.0, white);
+	let (left, right) = (rect.x.round() as u32, rect.max().x.round() as u32);
+	(rect.y.round() as u32..rect.max().y.round() as u32)
+		.flat_map(|y| (left..right).map(move |x| (x, y)))
+		.map(|(x, y)| image.pixel(x, y))
+		.collect()
+}
+
+/// A line in a long command, one text a step, reads and presses like the same
+/// line in a short one, whose tokens are elements.
+#[test]
+fn a_long_shell_commands_lines_look_and_press_as_a_short_ones() {
+	let pipe = json!([
+		{"text": "cat", "style": "cmd", "node": "c", "executionNode": "a"},
+		{"text": " ", "node": "a"},
+		{"text": "x.txt", "style": "path", "node": "p", "executionNode": "a"},
+		{"text": " "},
+		{"text": "|", "style": "op"},
+		{"text": " "},
+		{"text": "jq", "style": "cmd", "node": "j", "executionNode": "b"},
+		{"text": " ", "node": "b"},
+		{"text": "-r", "style": "flag", "node": "r", "executionNode": "b"},
+	]);
+	// The line's color runs and the steps pressing each of its words emits.
+	let line = |lines: usize| {
+		let (mut presentation, _) = long_shell(lines);
+		presentation["rows"][3]["segments"] = pipe.clone();
+		let mut pane = long_shell_pane(&presentation);
+		let row = all(&pane, "[data-row='visual/r3']")[0];
+		let elements = all(&pane, "[data-row='visual/r3'] *").len();
+		let shot = pixels(&mut pane, row);
+		pane.events();
+		let presses: Vec<_> = ["cat", "|", "jq"]
+			.map(|word| {
+				let at = pane
+					.app
+					.ui
+					.text_content(row)
+					.find(word)
+					.expect("a word of it");
+				let rect = pane.app.ui.rect(row).raw();
+				let cell = pane.cell.w;
+				#[expect(clippy::cast_precision_loss, reason = "a column")]
+				let x = rect.x + (at as f32 + 0.5) * cell;
+				pane.press(Vec2::new(x, rect.center().y), 1);
+				pane.release(Vec2::new(x, rect.center().y));
+				let event = pane.events().into_iter().find(|e| e["act"] == "shell-viz");
+				event.map(|e| e["value"].clone())
+			})
+			.to_vec();
+		(elements, shot, presses)
+	};
+	let (short, long) = (line(20), line(200));
+	assert!(long.0 < short.0, "{} elements in place of {}", long.0, short.0);
+	assert_eq!(long.2, short.2, "the same steps");
+	assert!(long.1 == short.1, "the same pixels");
+}
+
+#[test]
+fn a_long_shell_command_draws_a_lines_controls_when_it_comes_near() {
+	let (mut presentation, _) = long_shell(600);
+	presentation["rows"][500]["segments"] = json!([
+		{"text": "curl ", "style": "cmd", "node": "n500"},
+		{"text": "https://a.test", "style": "chip str", "node": "n500", "expanded": "https://a.test/x"},
+	]);
+	let mut pane = long_shell_pane(&presentation);
+	pane.click(with_class(&pane, "sf-shell-more")[0]);
+	pane.sync();
+	assert!(with_class(&pane, "sv-chip").is_empty(), "far from the view");
+	let row = all(&pane, "[data-row='visual/r500']")[0];
+	assert_eq!(pane.app.ui.text_content(row), "curl https://a.test");
+	let line = pane
+		.app
+		.ui
+		.rect(all(&pane, "[data-row='visual/r1']")[0])
+		.raw()
+		.h;
+	scroll_host(&mut pane, 500.0 * line - 200.0);
+	let chip = with_class(&pane, "sv-chip")[0];
+	pane.events();
+	pane.click(chip);
+	let events = pane.events();
+	assert!(events.iter().any(|e| e["value"] == "expand:n500"), "{events:?}");
+}
+
+#[test]
+fn a_long_running_shell_command_shows_its_playhead_among_drawn_rows() {
+	let (mut presentation, _) = long_shell(600);
+	presentation["running"] = json!(true);
+	// A script runs as one command: every line of it executes.
+	for row in &mut presentation["rows"].as_array_mut().expect("rows")[400..] {
+		row["active"] = json!(true);
+		row["state"] = json!("running");
+	}
+	let mut pane = long_shell_pane(&presentation);
+	let head = with_class(&pane, "sf-shell-playhead");
+	assert_eq!(head.len(), 1, "one playhead, on the first executing line");
+	let row = all(&pane, "[data-row='visual/r400']")[0];
+	assert!(pane.app.ui.inclusive_ancestors(head[0]).any(|el| el == row));
+	let clip = pane
+		.app
+		.ui
+		.rect(with_class(&pane, "sf-shell-panes")[0])
+		.raw();
+	let mut shown = Vec::new();
+	for row in with_class(&pane, "sf-shell-row") {
+		if clip.contains(pane.app.ui.rect(row).raw().center()) {
+			shown.push(pane.app.ui.text_content(row));
+		}
+	}
+	assert_eq!(shown.len(), 6, "the preview is full of lines: {shown:?}");
+	assert!(shown.iter().any(|l| l.contains("echo line 400")), "{shown:?}");
+}
+
+/// A script is one step of thousands of segments: crossing its tokens must
+/// not restyle them all.
+#[test]
+fn hovering_a_shell_step_restyles_lines_not_segments() {
+	// The elements restyled as the pointer goes onto a token, to the next one,
+	// to the next line, and off the code beside it.
+	let hover = |lines: usize, tokens: usize, focus: &[&str]| {
+		let mut presentation = shell_presentation(1);
+		presentation["original"] = json!([]);
+		presentation["rows"] = (0..lines)
+			.map(|line| {
+				let segments = vec![json!({"text": "ab ", "style": "arg", "node": "s"}); tokens];
+				json!({"id": format!("r{line}"), "depth": 0, "node": "s", "segments": segments})
+			})
+			.collect();
+		let mut pane = Pane::new();
+		pane.main(&[json!({"id": "cmd", "k": "shell", "p": {
+			"presentation": presentation, "steps": true, "focus": focus,
+		}})]);
+		pane.sync();
+		let rects: Vec<_> = with_class(&pane, "sf-shell-segment")
+			.into_iter()
+			.map(|el| pane.app.ui.rect(el).raw())
+			.collect();
+		assert_eq!(rects.len(), lines * tokens);
+		let end = rects[2 * tokens - 1];
+		let spots = [
+			(rects[0].center(), lines),
+			(rects[1].center(), lines),
+			(rects[tokens + 1].center(), lines),
+			(Vec2::new(end.max().x + 20.0, end.center().y), 0),
+		];
+		spots.map(|(at, washed)| {
+			let _ = pane.app.ui.take_flush_times();
+			pane.move_to(at);
+			pane.app.ui.update(pane.now);
+			assert_eq!(with_class(&pane, "sv-step-hover").len(), washed, "lines washed at {at:?}");
+			pane.app.ui.take_flush_times().restyled
+		})
+	};
+	for focus in [&[][..], &["s"]] {
+		let few = hover(3, 4, focus);
+		assert_eq!(few, hover(3, 20, focus), "grew with the tokens of a line, focus {focus:?}");
+		let [_, token, line, _] = hover(30, 4, focus);
+		assert_eq!((few[1], few[2]), (token, line), "a move inside the step grew with its lines");
+	}
 }
 
 #[test]
@@ -10837,7 +11150,7 @@ fn a_cmd_click_on_a_markdown_link_opens_it() {
 
 #[test]
 fn clicking_spaced_paths_in_markdown_opens_the_whole_path() {
-	for path in ["/home/me/My Docs/notes.txt", r"C:\dev\My Docs\notes.txt"] {
+	for path in ["/home/me/My Docs/notes.txt", r"C:\dev\My Docs\notes.txt", r"C:/dev\ notes.txt"] {
 		let shown = format!("{path}:3:2");
 		let href = format!("{path}#L3C2");
 		for text in [format!("Open \"{shown}\" next."), format!("Open `{shown}` next.")] {
@@ -10857,6 +11170,32 @@ fn clicking_spaced_paths_in_markdown_opens_the_whole_path() {
 					.view
 					.take()
 					.contains(&Output::Open { target: href.clone(), mods: Modifiers::default() }),
+				"{text}"
+			);
+		}
+	}
+}
+
+#[test]
+fn clicking_a_shell_escaped_path_in_markdown_opens_the_unescaped_path() {
+	for (shown, target) in [
+		(
+			r"~/downloads/Google\ Chrome\ for\ Testing.app",
+			"~/downloads/Google Chrome for Testing.app",
+		),
+		(r"My\ Drafts/100%\ final.rs:3:2", "My Drafts/100%25 final.rs#L3C2"),
+	] {
+		for text in [format!("Open `{shown}` next."), format!("Open {shown} next.")] {
+			let mut pane = Pane::new();
+			pane.plain = true;
+			pane.main(&[json!({"id": "m", "k": "md", "p": {"text": text}})]);
+			let link = link_text(&pane, shown);
+			pane.view.take();
+			pane.click(link);
+			pane.sync();
+			assert_eq!(
+				pane.view.take(),
+				[Output::Open { target: target.into(), mods: Modifiers::default() }],
 				"{text}"
 			);
 		}
@@ -11464,6 +11803,49 @@ fn a_picker_update_keeps_a_scrolled_list_where_it_is() {
 		selected.y >= viewport.y && selected.bottom() <= viewport.bottom(),
 		"the new selection is revealed"
 	);
+}
+
+#[test]
+fn a_repeated_picker_id_keeps_its_first_slot_and_latest_label() {
+	// omp's /effort can list "off" both before and after "auto".
+	let mut pane = Pane::new();
+	let items = json!([
+		{"id": "off", "label": "Disabled"}, {"id": "auto", "label": "Auto"},
+		{"id": "off", "label": "Off"}, {"id": "low", "label": "Low"}
+	]);
+	open_picker(&mut pane, json!({"items": items, "selected": "off"}));
+
+	assert_eq!(only_text(&pane, ".pk-count"), "3");
+	assert_eq!(only_text(&pane, "#pk-off .pk-label"), "Off");
+	let [off, auto, low] =
+		["#pk-off", "#pk-auto", "#pk-low"].map(|sel| pane.app.ui.rect(all(&pane, sel)[0]).raw());
+	assert!(off.bottom() <= auto.y && auto.bottom() <= low.y);
+}
+
+#[test]
+fn a_picker_keeps_the_first_explicit_position_even_across_groups() {
+	for order in [
+		json!(["off", "auto", "off", "low"]),
+		json!([
+			{"group": "first", "label": "First"}, "off", "auto",
+			{"group": "second", "label": "Second"}, "off", "low"
+		]),
+	] {
+		let mut pane = Pane::new();
+		let items = json!([
+			{"id": "low", "label": "Low"}, {"id": "auto", "label": "Auto"},
+			{"id": "off", "label": "Off"}
+		]);
+		open_picker(&mut pane, json!({"items": items, "order": order, "selected": "off"}));
+
+		assert_eq!(only_text(&pane, ".pk-count"), "3");
+		let [off, auto, low] =
+			["#pk-off", "#pk-auto", "#pk-low"].map(|sel| pane.app.ui.rect(all(&pane, sel)[0]).raw());
+		assert!(off.bottom() <= auto.y && auto.bottom() <= low.y);
+		if order[0].is_object() {
+			assert_eq!(all(&pane, ".pk-gl").len(), 2);
+		}
+	}
 }
 
 #[test]
@@ -16422,6 +16804,39 @@ fn a_partial_path_leads_to_the_file_the_history_names() {
 }
 
 #[test]
+fn a_partial_path_leads_to_the_file_an_edited_node_names() {
+	let old = "file:///work/a/src/view/peek.rs";
+	let new = "file:///work/b/src/view/peek.rs";
+	let read = |href: &str| json!([{"t": "Read "}, {"t": "peek", "s": "path", "href": href}]);
+	let mut pane = Pane::new();
+	pane.main(&[
+		json!({"id": "t", "k": "text", "p": {"spans": read(old)}}),
+		json!({"id": "a", "k": "md", "p": {"text": "In `view/peek.rs`."}}),
+	]);
+	let answer = |pane: &mut Pane| {
+		for (id, path) in stats(pane) {
+			let kind = if path.starts_with("file:") {
+				tern_surface::FileKind::File
+			} else {
+				tern_surface::FileKind::Missing
+			};
+			pane.view.file_stat(id, kind);
+		}
+		pane.sync();
+	};
+	answer(&mut pane);
+	assert_eq!(attr(&pane, link_text(&pane, "view/peek.rs"), "data-href").as_deref(), Some(old));
+	// The same nodes, one naming another file.
+	pane.frame(json!([
+		["set", "t", {"spans": read(new)}],
+		["set", "a", {"text": "Now in `src/view/peek.rs`."}],
+	]));
+	pane.sync();
+	answer(&mut pane);
+	assert_eq!(attr(&pane, link_text(&pane, "src/view/peek.rs"), "data-href").as_deref(), Some(new));
+}
+
+#[test]
 fn a_link_to_a_file_previews_its_lines_around_the_linked_one() {
 	let mut pane = Pane::new();
 	pane.main(&[
@@ -18128,6 +18543,80 @@ fn review_row(pane: &Pane, path: &str) -> NodeId {
 		.expect("listed")
 }
 
+/// A pane on a finished run's edit, `width` px wide, its review open.
+fn edits_review(split_diffs: bool, width: f32) -> Pane {
+	edits_review_at(split_diffs, width, 1.0)
+}
+
+/// [`edits_review`] with the interface's font `zoom` times its design size.
+fn edits_review_at(split_diffs: bool, width: f32, zoom: f32) -> Pane {
+	let mut pane = Pane::new();
+	pane.ui_font *= zoom;
+	pane.app.ui.set_viewport(width, 800.0, 1.0);
+	pane.work = true;
+	pane.split_diffs = split_diffs;
+	pane.main(&[recorded_edit("a", "src/a.rs", "@@ -1 +1 @@\n-before\n+after"), answer("reply")]);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	open_review(&mut pane);
+	pane
+}
+
+fn open_review(pane: &mut Pane) {
+	let head = with_class(pane, "sf-work-head")[0];
+	let counter = pane.child(head, "sf-work-counter");
+	pane.click(counter);
+	settle_review(pane);
+}
+
+/// Whether the review draws side by side, as its toggle must say.
+fn review_split(pane: &Pane) -> bool {
+	let drawn = !all(pane, ".sf-wr-diff .sf-dr").is_empty();
+	let on = with_class(pane, "kd-lay-s")[0];
+	assert_eq!(pane.app.ui.has_class(on, "on"), drawn, "the toggle shows the layout drawn");
+	drawn
+}
+
+#[test]
+fn a_review_opens_in_the_edits_setting_where_it_fits() {
+	assert!(!review_split(&edits_review(false, 1600.0)), "Inline");
+	assert!(review_split(&edits_review(true, 1600.0)), "Split");
+	assert!(!review_split(&edits_review(true, 700.0)), "Split without the width for it");
+}
+
+/// Its layout is the reader's from then on: neither a resize nor picking
+/// the layout it already has lets the setting change it before it closes.
+#[test]
+fn an_open_review_keeps_its_layout_until_it_closes() {
+	let resize = |pane: &mut Pane, width: f32| {
+		pane.app.ui.set_viewport(width, 800.0, 1.0);
+		pane.sync();
+		settle_review(pane);
+	};
+	let mut pane = edits_review(true, 1600.0);
+	resize(&mut pane, 700.0);
+	assert!(review_split(&pane), "narrowed while open");
+
+	let mut pane = edits_review(true, 700.0);
+	let unified = with_class(&pane, "kd-lay-u")[0];
+	pane.click(unified);
+	settle_review(&mut pane);
+	resize(&mut pane, 1600.0);
+	assert!(!review_split(&pane), "Inline picked while it was Inline");
+	pane.key(stencil_ui::Key::Escape);
+	settle_review(&mut pane);
+	open_review(&mut pane);
+	assert!(review_split(&pane), "reopened at that width");
+}
+
+/// The width side by side takes is in code columns, which the interface's
+/// font size leaves alone.
+#[test]
+fn a_larger_interface_font_does_not_split_a_review() {
+	assert!(!review_split(&edits_review_at(true, 840.0, 1.0)));
+	assert!(!review_split(&edits_review_at(true, 840.0, 2.0)));
+}
+
 #[test]
 fn work_counter_previews_its_run_and_reviews_a_frozen_copy_without_unfolding() {
 	use stencil_ui::Key;
@@ -18212,6 +18701,20 @@ fn work_counter_previews_its_run_and_reviews_a_frozen_copy_without_unfolding() {
 	let card = with_class(&pane, "sf-wr-card")[0];
 	let width = pane.app.ui.rect_now(card).raw().w;
 	let zoom = with_class(&pane, "sf-wr-zoom")[0];
+	let zoom_icon = |pane: &Pane| {
+		use stencil_icons::IconHandle;
+		let kids: Vec<_> = pane
+			.app
+			.ui
+			.children(zoom)
+			.iter()
+			.copied()
+			.filter(|&c| pane.app.ui.node(c).pseudo.is_none())
+			.collect();
+		assert_eq!(kids.len(), 1, "zoom button holds one icon, not stacked duplicates");
+		IconHandle { root: kids[0] }.current(&pane.app.ui)
+	};
+	assert_eq!(zoom_icon(&pane), Some(tern_icons::Icon::Expand.any()));
 	pane.app.ui.focus(zoom);
 	pane.key(Key::Enter);
 	settle_review(&mut pane);
@@ -18219,9 +18722,11 @@ fn work_counter_previews_its_run_and_reviews_a_frozen_copy_without_unfolding() {
 		pane.app.ui.rect_now(card).raw().w > width,
 		"Zoom expands the review without leaving it"
 	);
+	assert_eq!(zoom_icon(&pane), Some(tern_icons::Icon::Shrink.any()));
 	pane.key(Key::Space);
 	settle_review(&mut pane);
 	assert_eq!(pane.app.ui.rect_now(card).raw().w, width, "Space restores the review");
+	assert_eq!(zoom_icon(&pane), Some(tern_icons::Icon::Expand.any()));
 	let position = |pane: &Pane| pane.app.ui.text_content(with_class(pane, "kd-hn")[0]);
 	let next = with_class(&pane, "sf-wr-next")[0];
 	assert_eq!(position(&pane), "1/3");
@@ -18569,6 +19074,34 @@ fn a_runs_page_long_screenshots_fill_their_tiles_and_a_broken_one_reads_its_name
 	assert_eq!(held, [[768, 1536], [1200, 300]]);
 }
 
+/// The tiles go with the head as its run leaves the window; the decoded
+/// picture stays, so scrolling back shows it at once.
+#[test]
+fn a_runs_pictures_show_at_once_when_it_scrolls_back() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	let (blob, wire) = image_png(160, 100);
+	pane.screen.feed(&wire);
+	let mut shoot = bash("t0", "Shoot it", "done");
+	shoot["c"] = json!([{"id": "i0", "k": "image", "p": {"blob": blob, "alt": "shot.png"}}]);
+	let mut nodes = vec![shoot, bash("t1", "Look at it", "done")];
+	nodes.extend((0..200).map(|i| answer(&format!("a{i}"))));
+	pane.clip(240.0);
+	pane.main(&nodes);
+	pane.scroll_to(0.0);
+	pane.fit();
+	let tile = with_class(&pane, "sf-work-shot")[0];
+	image_callbacks_until(&mut pane, |pane| pane.app.ui.has_class(tile, "sf-thumb-ready"));
+	pane.scroll_end();
+	pane.fit();
+	assert!(!pane.app.ui.contains(tile), "scrolled away");
+	pane.scroll_to(0.0);
+	pane.fit();
+	let tiles = with_class(&pane, "sf-work-shot");
+	assert_eq!(tiles.len(), 1);
+	assert!(pane.app.ui.has_class(tiles[0], "sf-thumb-ready"), "no placeholder on the way back");
+}
+
 /// The lightbox steps through tool results and read galleries in transcript
 /// order.
 #[test]
@@ -18688,20 +19221,63 @@ fn a_packed_runs_head_and_lines_come_back_with_its_column() {
 	pane.fit();
 	assert_eq!(shown(&pane), first, "scrolled back");
 }
+/// A window scrolled through a long chat holds the heads and lines of the
+/// runs in it, not of every run it went past: letting go of the view, as a
+/// reconnect does, then costs a window of them.
+#[test]
+fn runs_scrolled_away_leave_no_heads_or_lines_behind() {
+	let nodes: Vec<Value> = (0..40)
+		.flat_map(|run| {
+			let steps = (0..4)
+				.map(move |step| ran(&format!("t{run}.{step}"), &format!("Step {run}.{step}"), "done"));
+			steps.chain([answer(&format!("a{run}"))])
+		})
+		.collect();
+	let drawn = |pane: &Pane| {
+		["sf-work-head", "sf-work-shots", "sf-work-more", "sf-work-line"]
+			.map(|class| with_class(pane, class))
+			.concat()
+	};
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.clip(240.0);
+	pane.main(&nodes);
+	pane.scroll_to(0.0);
+	pane.fit();
+	let opened = work_line(&pane, "Step 0.1");
+	pane.click(opened);
+	pane.sync();
+	assert!(!folds(&pane, "t0.1"), "the line opens its step");
+	let mut seen = Vec::new();
+	let mut top = 0.0;
+	while top < pane.app.ui.max_scroll(pane.host)[1] {
+		pane.scroll_to(top);
+		pane.fit();
+		seen.extend(drawn(&pane));
+		top += 200.0;
+	}
+	pane.scroll_end();
+	pane.fit();
+	let shown = drawn(&pane);
+	let left = seen
+		.iter()
+		.filter(|&&el| pane.app.ui.contains(el) && !shown.contains(&el))
+		.count();
+	assert_eq!(left, 0, "heads and lines kept out of the window");
+	// What the user opened is the run's, not its elements': it comes back.
+	pane.scroll_to(0.0);
+	pane.fit();
+	assert!(!folds(&pane, "t0.1"), "the step opened stays open");
+	let line = work_line(&pane, "Step 0.1");
+	assert_ne!(line, opened, "drawn anew");
+	pane.click(line);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert!(folds(&pane, "t0.1"), "a line drawn again folds its step back");
+}
+
 #[test]
 fn calls_in_a_compact_column_are_steps_of_the_run_around_it() {
-	// The lines sit in the column, before the call each stands for.
-	let lines = |pane: &Pane| {
-		let text = |line| pane.child_text(pane.child(line, "sf-work-row"), "sf-work-text");
-		let lines = with_class(pane, "sf-work-line").into_iter();
-		lines.map(|line| (text(line), line)).collect::<Vec<_>>()
-	};
-	let texts = |pane: &Pane| {
-		lines(pane)
-			.into_iter()
-			.map(|(text, _)| text)
-			.collect::<Vec<_>>()
-	};
 	let mut lint = bash("t2", "Lint it", "running");
 	lint["c"] = json!([{"id": "t2.out", "k": "text", "p": {"text": "No warnings."}}]);
 	let mut pane = Pane::new();
@@ -18717,7 +19293,7 @@ fn calls_in_a_compact_column_are_steps_of_the_run_around_it() {
 		]),
 	]);
 	assert_eq!(with_class(&pane, "sf-work-head").len(), 1, "the column splits no run");
-	assert_eq!(texts(&pane), ["Build it", "Test it"]);
+	assert_eq!(packed_lines(&pane), ["Build it", "Test it"]);
 	// A call that joins the column is a step too, and so is what follows it.
 	pane.frame(json!([
 		["set", "t2", {"status": "done"}],
@@ -18731,12 +19307,12 @@ fn calls_in_a_compact_column_are_steps_of_the_run_around_it() {
 	pane.sync();
 	pane.pass(FOLDED_MS);
 	assert_eq!(with_class(&pane, "sf-work-head").len(), 1);
-	assert_eq!(texts(&pane), ["Build it", "Test it", "Lint it", "Ship it", "Watch it"]);
+	assert_eq!(packed_lines(&pane), ["Build it", "Test it", "Lint it", "Ship it", "Watch it"]);
 	for id in ["t0", "t1", "n1", "t2", "t3", "t4"] {
 		assert!(folds(&pane, id), "{id} folds with its run");
 	}
 	// A line opens its own call and no other of the column.
-	let (_, line) = lines(&pane).swap_remove(2);
+	let line = with_class(&pane, "sf-work-line")[2];
 	pane.click(line);
 	assert!(!folds(&pane, "t2") && folds(&pane, "t1") && folds(&pane, "t3"));
 	// Folded to its head, the run leaves nothing of the column.
@@ -18744,7 +19320,108 @@ fn calls_in_a_compact_column_are_steps_of_the_run_around_it() {
 	pane.click(line);
 	pane.sync();
 	pane.pass(FOLDED_MS);
-	assert!(texts(&pane).is_empty());
+	assert!(packed_lines(&pane).is_empty());
+}
+
+/// Reads as omp sends those of one group with `display.toolActivity: concise`:
+/// a row each in one column, their bodies held back.
+fn read_group(id: &str, reads: &[&str]) -> Value {
+	let read = |id: &&str| {
+		let mut call = read_call(
+			&json!({"intent": format!("Read {id}"), "collapsible": true, "collapsed": true}),
+			false,
+		);
+		call["id"] = json!(id);
+		call
+	};
+	json!({"id": id, "k": "col", "p": {"role": "omp.tool.read"},
+		"c": reads.iter().map(read).collect::<Vec<_>>()})
+}
+
+/// The texts of the work fold's lines, in or out of a column.
+fn packed_lines(pane: &Pane) -> Vec<String> {
+	with_class(pane, "sf-work-line")
+		.into_iter()
+		.map(|line| pane.child_text(pane.child(line, "sf-work-row"), "sf-work-text"))
+		.collect()
+}
+
+#[test]
+fn reads_in_a_group_column_are_steps_of_the_run_around_it() {
+	let mut pane = Pane::new();
+	pane.work = true;
+	pane.main(&[
+		json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+		bash("t0", "Build it", "done"),
+		compact("c", &[bash("t1", "Test it", "done"), read_group("g", &["r1", "r2"])]),
+		read_group("h", &["r3"]),
+		bash("t2", "Ship it", "running"),
+	]);
+	assert_eq!(with_class(&pane, "sf-work-head").len(), 1, "no column splits the run");
+	// A read joins the packed group while the run goes on.
+	let joined = read_group("x", &["r5"])["c"][0].clone();
+	pane.frame(json!([
+		["add", "r5", "g", null, joined],
+		["set", "t2", {"status": "done"}],
+		["add", "a", "main", null, answer("a")],
+	]));
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	let head = with_class(&pane, "sf-work-head");
+	assert_eq!(head.len(), 1);
+	pane.click(head[0]);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(packed_lines(&pane), [
+		"Build it", "Test it", "Read r1", "Read r2", "Read r5", "Read r3", "Ship it"
+	]);
+	for id in ["t0", "t1", "r1", "r2", "r5", "r3", "t2"] {
+		assert!(folds(&pane, id), "{id} folds with its run");
+		if let Some(el) = pane.el(id) {
+			assert!(!pane.app.ui.node(el).layout().has_box, "{id} takes no room");
+		}
+	}
+	// A packed read's line asks for its own body and shows it without the
+	// read's head.
+	pane.events();
+	pane.click(with_class(&pane, "sf-work-line")[3]);
+	pane.sync();
+	assert_eq!(pane.events(), [json!({"ev": "toggle", "id": "r2", "collapsed": false, "sf": "s1"})]);
+	assert!(!folds(&pane, "r2") && folds(&pane, "r1") && folds(&pane, "r5"));
+	let tool = pane.el("r2").expect("drawn");
+	let title = pane.child(tool, "sf-tool-head");
+	pane.pass(FOLDED_MS);
+	assert!(!pane.app.ui.node(title).layout().has_box, "the line is its head");
+}
+
+/// A run starting in a read group seats its head there, and a group omp hides
+/// adds no step.
+#[test]
+fn a_run_starts_in_a_read_group_and_passes_over_a_hidden_one() {
+	let mut hidden = read_group("h", &["r3"]);
+	hidden["p"]["hidden"] = json!(true);
+	for first in [
+		read_group("g", &["r1", "r2"]),
+		compact("c", &[read_group("g", &["r1", "r2"]), bash("t1", "Test it", "done")]),
+	] {
+		let packed = first["id"] == "c";
+		let mut pane = Pane::new();
+		pane.work = true;
+		pane.main(&[
+			json!({"id": "q", "k": "md", "p": {"text": "Why?"}}),
+			first,
+			hidden.clone(),
+			bash("t2", "Ship it", "done"),
+			answer("a"),
+		]);
+		assert_eq!(with_class(&pane, "sf-work-head").len(), 1);
+		let mut lines = vec!["Read r1", "Read r2"];
+		lines.extend(packed.then_some("Test it"));
+		lines.push("Ship it");
+		assert_eq!(packed_lines(&pane), lines);
+	}
 }
 
 #[test]
@@ -20588,6 +21265,34 @@ fn a_picker_preview_follows_the_child_marked_focused_over_the_omp_role() {
 }
 
 #[test]
+fn prefs_number_disables_both_steps_until_the_limits_are_valid() {
+	let sections = |min: i32, max: i32| {
+		json!([{"id": "s", "page": "a", "rows": [{
+			"id": "size", "label": "Size",
+			"control": {"k": "number", "value": 5, "unit": "px", "step": 2, "min": min, "max": max},
+		}]}])
+	};
+	let mut pane = Pane::new();
+	pane.main(&[json!({"id": "pf", "k": "prefs", "p": {
+		"title": "Settings", "page": "a", "pages": [{"id": "a", "label": "A"}],
+		"sections": sections(10, 0),
+	}})]);
+	assert_eq!(only_text(&pane, ".pf-step .v"), "5 px");
+	assert_eq!(all(&pane, ".pf-step button[disabled]").len(), 2);
+
+	pane.frame(json!([["set", "pf", {"sections": sections(5, 6)}]]));
+	pane.sync();
+	let [increase] = all(&pane, ".pf-step button[data-act=step]")[..] else {
+		panic!("only the increase button can step");
+	};
+	pane.click(increase);
+	pane.sync();
+	assert_eq!(pane.events(), [
+		json!({"ev": "change", "sf": "s1", "id": "pf", "item": "size", "value": 6.0})
+	]);
+}
+
+#[test]
 fn prefs_switch_rows_mark_the_query_as_it_is_typed() {
 	let sections = |on: bool| {
 		json!([{"id": "s", "page": "a", "rows": [{
@@ -20623,6 +21328,25 @@ fn prefs_switch_rows_mark_the_query_as_it_is_typed() {
 	pane.frame(json!([["set", "pf", {"query": ""}]]));
 	pane.sync();
 	assert_eq!(marks(&pane), [""; 0], "clearing the search clears its marks");
+}
+
+#[test]
+fn prefs_search_marks_original_characters_when_lowercase_shifts_byte_offsets() {
+	let mut pane = Pane::new();
+	pane.main(&[json!({"id": "pf", "k": "prefs", "p": {
+		"title": "Settings", "page": "a", "pages": [{"id": "a", "label": "A"}],
+		"query": "k", "sections": [{"id": "s", "page": "a", "rows": [{
+			"id": "units", "label": "\u{212a}İİ", "hint": "İX", "control": {"k": "switch", "on": false},
+		}]}],
+	}})]);
+	// The label and its lowercase form use seven bytes apiece.
+	assert_eq!(only_text(&pane, "mark.pf-hit"), "\u{212a}");
+	pane.frame(json!([["set", "pf", {"query": "i\u{307}i"}]]));
+	pane.sync();
+	assert_eq!(only_text(&pane, "mark.pf-hit"), "İİ");
+	pane.frame(json!([["set", "pf", {"query": "x"}]]));
+	pane.sync();
+	assert_eq!(only_text(&pane, "mark.pf-hit"), "X");
 }
 
 #[test]

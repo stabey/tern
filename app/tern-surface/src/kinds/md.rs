@@ -122,7 +122,9 @@ use stencil_term::{
 	surface::{Derived, EpochId},
 };
 use stencil_termview::pathlink::{self, Found};
-use stencil_ui::{Document, EventKind, NodeId, ScrollBlock, SourceCopy, Tag, TextPos, gfx};
+use stencil_ui::{
+	Document, EventKind, ItemMeasure, NodeId, ScrollBlock, SourceCopy, Tag, TextPos, gfx,
+};
 
 pub(crate) use self::typing::Typing;
 use crate::{
@@ -540,7 +542,12 @@ pub(crate) fn pace_measurements(
 	el: NodeId,
 	pace: bool,
 ) {
-	ui.pace_item_measurements(el, pace && run::in_main(doc, id));
+	let measure = if pace && run::in_main(doc, id) {
+		ItemMeasure::Paced
+	} else {
+		ItemMeasure::Mount
+	};
+	ui.set_item_measure(el, measure);
 }
 
 /// Rewind picks a whole recorded thought, so its body is readable Markdown, not
@@ -1659,12 +1666,12 @@ fn code_file(code: &str) -> Option<Vec<Span>> {
 
 /// The path `found` in `chars` as written, a `path` span linked to it.
 ///
-/// The link is the path (`%` and `#` escaped, as a link target's path is
-/// `%XX`-decoded) and its position as a fragment: `#L12`, `#L12C4` or
+/// The link is the path with shell-escaped spaces decoded (`%` and `#`
+/// URL-encoded), plus its position as a fragment: `#L12`, `#L12C4` or
 /// `#L10-L20`, which the host opens at that line.
 fn file_span(chars: &[char], found: &Found) -> Span {
 	let mut href = String::with_capacity(found.path.len() + 12);
-	for &c in &chars[found.path.clone()] {
+	for c in found.path_chars(chars) {
 		match c {
 			'%' => href.push_str("%25"),
 			'#' => href.push_str("%23"),

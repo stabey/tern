@@ -53,7 +53,8 @@ impl View {
 	/// in for the inline one ([`Surfaces::stand_in`]), and not suspended
 	/// (its `main` scrolls with the pane), the focus is the `dock`'s editor
 	/// (omp's composer) and no list is open at its caret (omp's
-	/// autocomplete, which pages with them).
+	/// autocomplete, which pages with them), or the question that has the
+	/// keys is collapsed ([`dialog`]).
 	pub fn pages_pane(
 		&self,
 		ui: &stencil_ui::Document,
@@ -75,6 +76,9 @@ impl View {
 			return false;
 		}
 		let st = self.st.borrow();
+		if st.composer.ask.hides_keys() {
+			return true;
+		}
 		let dock = st.regions[1];
 		let composing = st
 			.editing
@@ -91,7 +95,8 @@ impl View {
 	/// (typeahead, an empty [`Edited`]), or natively: its selection moves, or
 	/// the host gets the `edit` event (its `sf` set) to send the program and
 	/// text for the clipboard. `None` when it does not apply
-	/// ([`View::accepts`]).
+	/// ([`View::accepts`]). An edit in a collapsed question opens it
+	/// ([`dialog`]).
 	pub fn edit(&mut self, ui: &mut stencil_ui::Document, op: EditOp<'_>) -> Option<Edited> {
 		let mut st = self.st.borrow_mut();
 		let st = &mut *st;
@@ -107,6 +112,9 @@ impl View {
 			let edited = picker_edit(ui, m, &id, &sf, op);
 			st.dirty = true;
 			return Some(edited);
+		}
+		if st.composer.ask.hides_keys() && Accepting::new(ui, st).accepts(op) {
+			dialog::collapse(st, ui, false);
 		}
 		let id = st.editing.focus.clone()?;
 		let m = st.nodes.get_mut(&id)?;
@@ -132,6 +140,8 @@ impl View {
 			edited.event = None;
 			st.editing.redraw.push(id.clone());
 			st.editing.waiting = true;
+		} else if kinds::editor::replay_finished(m) {
+			st.editing.redraw.push(id.clone());
 		}
 		if let Some(Value::Object(ev)) = &mut edited.event {
 			ev.insert("sf".into(), Value::String(st.sf.clone()));
@@ -198,6 +208,24 @@ impl View {
 			|| st.out.iter().any(Output::is_input)
 	}
 
+	/// Shows the whole edit sent when a program woke, without sending it
+	/// again. Further typing uses the same expectation as ordinary input.
+	pub fn replayed(&mut self, draft: Replay) -> bool {
+		let mut st = self.st.borrow_mut();
+		if st.editing.focus.as_deref() != Some(&draft.node)
+			|| !st.editing.replayable_composers.contains(&draft.node)
+		{
+			return false;
+		}
+		let Some(m) = st.nodes.get_mut(&draft.node) else {
+			return false;
+		};
+		kinds::editor::replayed(m, draft.text, draft.cursor, &draft.typed);
+		st.editing.redraw.push(draft.node);
+		st.dirty = true;
+		true
+	}
+
 	/// The host wrote `sent` to the program at the focused editor's caret
 	/// ([`kinds::editor::sent`]): the typing draws at the caret at once, and
 	/// native editing and [`View::host_text`] work on what its text and caret
@@ -217,6 +245,10 @@ impl View {
 		};
 		if kinds::editor::sent(ui, m, sent) {
 			st.refit.push(id.clone());
+			st.dirty = true;
+		}
+		if kinds::editor::replay_finished(m) {
+			st.editing.redraw.push(id.clone());
 			st.dirty = true;
 		}
 		// Typing while the draft waits for the link: it edits the draft.
@@ -1150,12 +1182,15 @@ pub(super) fn program_drew(cx: &mut Cx<'_>) {
 			return;
 		};
 		let st = &mut *st;
-		if st
-			.nodes
-			.get_mut(&id)
-			.is_some_and(|m| kinds::editor::lapse(ui, m))
-		{
-			st.refit.push(id);
+		let Some(m) = st.nodes.get_mut(&id) else {
+			return;
+		};
+		if kinds::editor::lapse(ui, m) {
+			st.refit.push(id.clone());
+			st.dirty = true;
+		}
+		if kinds::editor::replay_finished(m) {
+			st.editing.redraw.push(id);
 			st.dirty = true;
 		}
 	});

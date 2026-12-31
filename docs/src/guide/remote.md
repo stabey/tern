@@ -19,6 +19,10 @@ tern remote setup [user@]HOST[:SSH-PORT]
 Tern then connects over UDP port 8376, or through Stencil's relay when that
 port can't be reached.
 
+When a Linux systemd user service runs with `--authorized-keys`, setup adds
+the key there instead of to `~/.ssh/authorized_keys`. If that file isn't
+writable, setup prints the path and the line to add.
+
 On macOS, nobody needs to sign in at the desktop, and closing SSH or signing
 out of the desktop doesn't stop the service. Run **Add remote host…** again
 to move an older installation out of the desktop session; its host key stays
@@ -32,7 +36,7 @@ per-user service after a reboot. For unattended startup, opt in below.
 | **Switch host…** ⌃⌘H (Ctrl+Shift+J) | Show another host's sessions, or connect to a saved host |
 | **Switch host window…** | Show another of the current host's windows here: the sessions its window there runs, or those a window left running |
 | **New session on host…** | Start a session there |
-| **Disconnect from host…** | Close the connection; the host's programs keep running |
+| **Disconnect from host…** | Close the connection; the host stays saved and its programs keep running |
 | **Forget saved host…** | Remove a host from the list |
 | **Update remote host…** | Update a host running an older Tern (also **Update** on its row in Settings › Hosts, or `tern remote update HOST`): it installs the newest build there, no sign-in needed, and your sessions there carry on |
 
@@ -64,8 +68,37 @@ Settings › Hosts lists the hosts you use, the ones in your SSH config, and
 the host keys Tern has pinned. **Connection notices** says when a host
 can't be reached or drops. **Remote panes reach localhost on** picks whose
 `localhost` a remote pane's browser blocks open: the remote host's (the
-default) or this machine's. Settings › Sessions › At launch › Reconnect to
-remote hosts attaches the hosts the last window used when Tern starts.
+default) or this machine's.
+
+While Settings › Sessions › At launch › **Reconnect to remote hosts** is on
+(the default), Tern reconnects to your saved hosts when it starts, including
+hosts you disconnected from: to stop one from coming back, forget it. With
+the setting off, saved hosts wait in Settings › Hosts until you connect to
+them.
+
+### Opening a remote dev server in your own browser
+
+Right-click an `http://localhost`, `127.0.0.1` or `[::1]` link in a remote
+pane and pick **Forward port and open in default browser**. Tern forwards
+that port from the pane's host to your computer, on the same port number
+when it is free and on another one otherwise, and opens the page there.
+Picking the same port again reuses the forward, which lasts until you stop
+it or disconnect the host.
+
+Settings › Hosts › Port forwarding lists the forwarded ports. Each can be
+opened in the default browser again or stopped, which also closes the
+connections open through it.
+
+To have a click do the same, turn on **Forward localhost links from
+remote panes** there. Then ⌥-click (Alt-click) opens such a link in
+a browser block instead. Tern forwards a port only when you open a link to it,
+never because a server started.
+
+Only your computer can reach the forwarded port, and only the browser Tern
+opened gets through: another browser, or `curl`, gets `403 Forbidden`. After
+restarting the browser, open the link from Tern again. `https://` links
+can't be forwarded, and the item is missing when the host's access policy
+forwards nothing for your login.
 
 ## Starting an unattended Mac at boot
 
@@ -123,11 +156,11 @@ From a shell:
   (macOS) and runs that copy, which updates itself. Run it again to move an
   older system service onto the copy.
 - `tern remote serve --user` runs the service in the foreground. To find
-  its outside address, the service asks public STUN servers (Cloudflare,
-  Google, Twilio) about every five minutes, keeps the mapping open with up
-  to two that answered in between, and asks the router to forward its port
-  (NAT-PMP, PCP, UPnP). `--no-stun` and `--no-portmap` turn those off, for
-  a host that clients reach on its LAN or VPN address or through the relay.
+  its outside address, the service asks [STUN servers](#direct-connections)
+  about every five minutes, keeps the mapping open with up to two that
+  answered in between, and asks the router to forward its port (NAT-PMP,
+  PCP, UPnP). `--no-stun` and `--no-portmap` turn those off, for a host that
+  clients reach on its LAN or VPN address or through the relay.
 - `tern remote host-key --user` prints the host key again.
 - `tern remote pair` prints a code that pairs a phone with this computer,
   as **Connect from mobile…** shows it, for a computer without a window.
@@ -159,18 +192,41 @@ the host still has its old key, `tern remote host-key` also prints it as
 keys are refused: a device that has not connected since must connect by the
 new endpoint id, or pin the new fingerprint with `tern remote trust`.
 
+Connections also agree on their keys with a post-quantum exchange
+(X25519MLKEM768), so traffic recorded today stays unreadable to a later
+quantum computer. This needs a Tern that has it on both ends; with an older
+one they use X25519. `tern remote doctor` names the exchange a host agreed
+on.
+
 ## Phones and tablets
 
 Tern for iPhone, iPad and Android drives your computer's sessions. On the
 computer, **Connect from mobile…** shows a pairing code to scan with the
 app; `tern remote pair` prints one in a terminal. See
 [Tern on iPhone, iPad and Android](../guides/mobile.md) for getting
-the app, pairing and adding hosts by address.
+the app, pairing, removing a phone and adding hosts by address.
 
 A paired computer reaches the phone while the app is closed: an agent that
 starts waiting for you sends a notification, and while agents work a Live
 Activity (iOS) or an ongoing notification (Android) shows what they do.
 Settings › Agents › Notifications › Live Activity turns that off.
+
+## Direct connections
+
+A connection made through the relay moves to a direct one when both sides can
+reach each other. To offer an address that works from outside your network,
+Tern asks public STUN servers what address it is seen at: those of
+Cloudflare, Google, Twilio and Nextcloud and, only on a computer set to a time
+zone of mainland China, Xiaomi's and Bilibili's when fewer than two of the
+others answer. They see your IP address, never what you connect to.
+
+Settings › Hosts › Direct connections › **Built-in STUN servers**, turned
+off, asks your own servers instead: `stun_servers` in `settings.json`, such as
+`["stun.example.com", "192.0.2.1:3479"]` (port 3478 unless given). Name two or
+more, since telling how your router maps ports takes two answers. An empty
+list asks none, and more connections stay on the relay. `tern remote serve
+--user` follows the setting from its next start; for the system service, use
+`--no-stun`.
 
 ## When a host doesn't connect
 
@@ -182,3 +238,7 @@ tests each step between this machine and the host on its own (the address,
 your keys, UDP to the port, the relay, the pinned host key and logging in)
 and prints `ok`, `warn`, `FAIL` with the fix, or `skip` for each. On the
 host, `tern remote doctor --host` checks the service's side.
+For a user service, run `tern remote doctor --host --mode user` as the user
+running it. On Linux, it checks the running systemd user service's key file
+and access policy, and `journalctl --user -u tern-remote` shows its log.
+For a system service, use `sudo tern remote doctor --host --mode system`.

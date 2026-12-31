@@ -54,10 +54,11 @@
 //!
 //! # Transport
 //!
-//! One QUIC connection per window ([`noq`], TLS 1.3 on *ring*): it
-//! survives address changes (roaming), keeps alive through NAT, and
-//! multiplexes every pane. It reaches the host one of two ways, behind one
-//! connection type ([`stencil_net::Conn`]):
+//! One QUIC connection per window ([`noq`], TLS 1.3 on *ring* with a
+//! post-quantum key exchange, [`stencil_net::tls`]): it survives address
+//! changes (roaming), keeps alive through NAT, and multiplexes every pane. It
+//! reaches the host one of two ways, behind one connection type
+//! ([`stencil_net::Conn`]):
 //! - **Directly**: `host[:port]` ([`HostSpec`]) over UDP — the LAN, a public
 //!   address, a private network ([`stencil_net::Network`]: a tailnet,
 //!   Cloudflare Mesh).
@@ -204,6 +205,10 @@
 //!   (and, in the challenged login, a fresh server nonce), which only that
 //!   connection's two ends know, so a captured signature is worthless on any
 //!   other connection.
+//! - **Whoever records traffic for a later quantum computer**: the key exchange
+//!   is X25519MLKEM768, so what a connection carried stays unreadable. A Tern
+//!   from before it agrees on X25519 instead, and `tern remote doctor` names
+//!   which it was.
 //! - **Unauthenticated clients**: nothing but the handshake runs before
 //!   authentication completes — no daemon is contacted, no user looked up
 //!   beyond the policy and `authorized_keys`, no process started but a bounded
@@ -292,6 +297,9 @@
 //!   good as where it was copied from (it is the key).
 //! - The relay's availability: without it a host is reached only where a direct
 //!   path exists; its operator sees connection metadata.
+//! - Addresses in recorded punch offers: they are sealed to a key inside the
+//!   host's identity, a classical one ([`stencil_net::punch`]), so whoever
+//!   recorded them at the relay can read them with a quantum computer.
 //! - Direct paths after a relayed login: the host's addresses (LAN, tailnet,
 //!   the public one the relay sees) go only to a client that logged in, inside
 //!   the encrypted connection; a client that has not logged in can make the
@@ -335,7 +343,14 @@ const HOST_KEYS: stencil_net::KeyFiles = stencil_net::KeyFiles {
 	cert_name: "tern",
 };
 
+/// Where the macOS system remote service and its login helper write their
+/// rotating logs: launchd starts system daemons without `HOME`.
+#[cfg(all(unix, desktop))]
+pub const MACOS_SYSTEM_LOG_DIR: &str = "/Library/Logs/Tern";
+
 pub use service::{Service, Upgrade};
+#[cfg(native)]
+pub(crate) use spec::remove_replaced;
 pub use spec::{
 	DEFAULT_PORT, EndpointId, HostSpec, ParseError, SavedHost, add_host, escape_user, forget_host,
 	hosts, last_shown, move_host, picked_window, remove_host, rename_host, saved_name,
@@ -403,6 +418,47 @@ mod setup;
 // Connections the host makes for a client, over the link.
 #[cfg(native)]
 mod tunnel;
+
+/// Whether losing a reply stream can leave the terminal mirrors in sync.
+#[cfg(native)]
+const fn media_route(route: super::wire::Route) -> bool {
+	matches!(route, super::wire::Route::Screen(_) | super::wire::Route::Audio(_))
+}
+
+/// A connected host and client for reply-stream tests.
+#[cfg(all(test, desktop))]
+async fn loopback_link() -> (stencil_net::Conn, stencil_net::Conn) {
+	use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+	use noq::Endpoint;
+	use stencil_net::{Conn, NodeKey, tls};
+
+	let dir = tempfile::tempdir().expect("tmp");
+	let host = NodeKey::load_or_create(dir.path(), HOST_KEYS).expect("host key");
+	let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+	let options = profile::tls(Duration::from_secs(5), true);
+	let server =
+		Endpoint::server(tls::server_config(&host, &options).expect("config"), bind).expect("bind");
+	let client = Endpoint::client(bind).expect("client");
+	let config = tls::client_config(vec![host.fingerprint().to_owned()], Arc::default(), &options)
+		.expect("client config");
+	let connect = client
+		.connect_with(config, server.local_addr().expect("addr"), "tern")
+		.expect("connect");
+	let (host, peer) = tokio::join!(
+		async {
+			server
+				.accept()
+				.await
+				.expect("connection")
+				.await
+				.expect("handshake")
+		},
+		connect,
+	);
+	(Conn::from(host), Conn::from(peer.expect("handshake")))
+}
+
 /// `known_hosts` in Tern's config directory: the host keys it pins.
 #[cfg(native)]
 pub fn known_hosts_path() -> Option<std::path::PathBuf> {
@@ -413,6 +469,9 @@ mod update;
 // Updating a host resolves its build from this machine.
 #[cfg(desktop)]
 mod upgrade;
+// Who logs in to a user's own service: authorized_keys and paired devices.
+#[cfg(desktop)]
+mod user_keys;
 #[cfg(all(unix, hosts))]
 mod utmp;
 
@@ -430,6 +489,8 @@ pub use discover::{Peer, PeerSource, discover};
 pub(super) use login::upgrade_own;
 #[cfg(native)]
 pub use origin::FileAsk;
+#[cfg(desktop)]
+pub use origin::outside::{ForwardedPort, LocalPage, forwardable};
 #[cfg(native)]
 pub use pages::PageProxy;
 #[cfg(native)]
@@ -437,6 +498,8 @@ pub use rekey::{rekey, rekey_settings};
 #[cfg(native)]
 #[doc(hidden)]
 pub use relay::use_relay;
+#[cfg(native)]
+pub use relay::use_stun_servers;
 #[cfg(desktop)]
 pub use setup::{Setup, SetupDone, SetupEvent, SetupOptions, SetupStep};
 #[cfg(desktop)]

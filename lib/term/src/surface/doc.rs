@@ -226,6 +226,7 @@ struct SubtreeCounts {
 	images:    u32,
 	agents:    u32,
 	content:   u32,
+	replies:   u32,
 }
 
 impl SubtreeCounts {
@@ -235,6 +236,7 @@ impl SubtreeCounts {
 			&& self.images == 0
 			&& self.agents == 0
 			&& self.content == 0
+			&& self.replies == 0
 	}
 
 	const fn add_assign(&mut self, other: Self) {
@@ -243,6 +245,7 @@ impl SubtreeCounts {
 		self.images += other.images;
 		self.agents += other.agents;
 		self.content += other.content;
+		self.replies += other.replies;
 	}
 
 	const fn sub_assign(&mut self, other: Self) {
@@ -251,6 +254,7 @@ impl SubtreeCounts {
 		self.images -= other.images;
 		self.agents -= other.agents;
 		self.content -= other.content;
+		self.replies -= other.replies;
 	}
 }
 
@@ -258,7 +262,7 @@ impl SubtreeCounts {
 /// collected in the same pass as applying or pre-building the frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FrameNamed {
-	/// Blob ids named by `image` nodes and `editor`/`input` `decor` ranges.
+	/// The ids of the blobs those nodes draw ([`super::drawn_blobs`]).
 	pub(crate) blobs: Vec<String>,
 	/// Ids of `media` nodes added or whose `path`/`rev` was set.
 	pub(crate) media: Vec<Arc<str>>,
@@ -449,6 +453,7 @@ impl Node {
 			images:    matches!(self.kind, Kind::Image) as u32,
 			agents:    matches!(self.kind, Kind::Agent) as u32,
 			content:   (self.flags & (FLAG_TEXT | FLAG_LINES | FLAG_HUNKS) != 0) as u32,
+			replies:   matches!(part::chat(self), Some(part::Chat::Reply)) as u32,
 		}
 	}
 
@@ -983,6 +988,27 @@ impl Document {
 		Some(node)
 	}
 
+	/// The last reply in `main` in document order, skipping branches with no
+	/// replies, including the bodies of rewound turns.
+	#[must_use]
+	pub fn chat_last_reply(&self) -> Option<&Node> {
+		let mut node = self
+			.nodes
+			.get("main")
+			.filter(|node| node.counts.replies != 0)?;
+		loop {
+			if node.counts.replies == 1 && part::chat(node) == Some(part::Chat::Reply) {
+				return Some(node);
+			}
+			node = node
+				.children
+				.iter()
+				.rev()
+				.filter_map(|id| self.nodes.get(id))
+				.find(|child| child.counts.replies != 0)?;
+		}
+	}
+
 	/// The outermost `agent` nodes at or under `node` of the program's tree,
 	/// in document order. Only branches leading to one are followed, so a
 	/// long transcript around them is never walked.
@@ -1096,6 +1122,14 @@ impl Document {
 	#[must_use]
 	pub const fn from_snapshot(&self, node: &Node) -> bool {
 		node.version <= self.restored
+	}
+
+	/// Whether this node came with a restored snapshot, however it changed
+	/// since: the program that drew it goes on. False for one the program
+	/// added as the host watched, or in a document it opened anew.
+	#[must_use]
+	pub const fn born_in_snapshot(&self, node: &Node) -> bool {
+		node.born <= self.restored
 	}
 
 	/// Records the snapshot provenance of the just-replayed nodes.
@@ -1731,16 +1765,7 @@ impl Document {
 		let mut card_dirty = false;
 		let mut media_touched = false;
 		for (key, value) in entries {
-			if kind == Kind::Image
-				&& key == "blob"
-				&& let Some(blob) = value.as_str()
-			{
-				named.blobs.push(blob.to_owned());
-			} else if matches!(kind, Kind::Editor | Kind::Input) && key == "decor" {
-				named
-					.blobs
-					.extend(super::decor_blobs(Some(&value)).map(str::to_owned));
-			} else if kind == Kind::Media && (key == "path" || key == "rev") {
+			if kind == Kind::Media && (key == "path" || key == "rev") {
 				media_touched = true;
 			}
 			if key == "role" || key == "composerPart" {
@@ -1780,6 +1805,9 @@ impl Document {
 				}
 			}
 		}
+		named
+			.blobs
+			.extend(super::drawn_blobs(kind, &node.props).map(str::to_owned));
 		if media_touched {
 			named.media.push(Arc::clone(&id));
 		}
@@ -3117,19 +3145,12 @@ fn push_built_node(
 		if value.get("age").is_some_and(Value::is_number) {
 			nested.push((key.clone(), now));
 		}
-		if kind == Kind::Image
-			&& key == "blob"
-			&& let Some(blob) = value.as_str()
-		{
-			sink.named.blobs.push(blob.to_owned());
-		} else if matches!(kind, Kind::Editor | Kind::Input) && key == "decor" {
-			sink
-				.named
-				.blobs
-				.extend(super::decor_blobs(Some(value)).map(str::to_owned));
-		}
 		props_weight += key.len() + value_weight(value);
 	}
+	sink
+		.named
+		.blobs
+		.extend(super::drawn_blobs(kind, &props).map(str::to_owned));
 	if kind == Kind::Media {
 		sink.named.media.push(Arc::clone(&id));
 	}

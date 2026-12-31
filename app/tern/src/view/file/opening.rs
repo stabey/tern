@@ -11,8 +11,70 @@ use super::*;
 /// drop, a link, the system, `tern open`, a menu): the plugins'
 /// `tern.route.open` handlers decide first (a plugin block, a URL, another
 /// path, or nothing more), else [`open`].
+///
+/// The disk finds the file's identity before this returns. A followed link,
+/// whose caller can wait for the block, opens with [`open_linked`].
 pub fn open_from(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Opened {
 	open.file.path = resolve(app, &open.file);
+	let open = match route(app, open, origin) {
+		Routed::Taken(opened) => return opened,
+		Routed::Here(open) => open,
+		Routed::Elsewhere(mut open) => {
+			open.file.path = resolve(app, &open.file);
+			open
+		},
+	};
+	// A glimpse from the Files pane, the palette or the like keeps showing
+	// the source; a link's shows the page as it always did.
+	let pages = origin == plugins::Origin::Link || open.how != Where::Glimpse;
+	open_resolved(app, open, pages).into()
+}
+
+/// [`open_from`] for a followed link: its file is looked up off the window's
+/// thread ([`look_up`]), and `then` hears what became of it.
+pub(in crate::view) fn open_linked(
+	app: &mut Tern,
+	open: Open,
+	then: impl FnOnce(&mut Tern, Opened) + 'static,
+) {
+	look_up(app, open.file.clone(), move |app, file, _| {
+		open_found(app, Open { file, ..open }, then);
+	});
+}
+
+/// Opens the file [`look_up`] found for a followed link, the plugins'
+/// `tern.route.open` handlers deciding first; `then` hears what became of it.
+pub(in crate::view) fn open_found(
+	app: &mut Tern,
+	open: Open,
+	then: impl FnOnce(&mut Tern, Opened) + 'static,
+) {
+	match route(app, open, plugins::Origin::Link) {
+		Routed::Taken(opened) => then(app, opened),
+		Routed::Here(open) => {
+			let opened = open_resolved(app, open, true).into();
+			then(app, opened);
+		},
+		Routed::Elsewhere(open) => look_up(app, open.file.clone(), move |app, file, _| {
+			let opened = open_resolved(app, Open { file, ..open }, true).into();
+			then(app, opened);
+		}),
+	}
+}
+
+/// What the plugins' `tern.route.open` handlers made of an open.
+enum Routed {
+	/// They took it: nothing more to open.
+	Taken(Opened),
+	/// It opens as asked.
+	Here(Open),
+	/// It opens a path they named, whose identity is not known yet.
+	Elsewhere(Open),
+}
+
+/// Asks the plugins' `tern.route.open` handlers about `open`, its file
+/// identified ([`resolve`]).
+fn route(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Routed {
 	// A file association asks to see the file, not for another copy of
 	// its tab. A different file still gets a tab of its own.
 	if origin == plugins::Origin::System
@@ -36,40 +98,33 @@ pub fn open_from(app: &mut Tern, mut open: Open, origin: plugins::Origin) -> Ope
 		origin,
 	};
 	match plugins::route_open(app, &request) {
-		None => {},
+		None => Routed::Here(open),
 		Some(Decision::Block { kind, args }) => {
 			let dir = open.file.path.parent().map(Path::to_path_buf);
 			let id = app
 				.session
 				.routed_plugin_block(open.file.host, &kind, args, dir, open.how);
 			app.render();
-			return id.into();
+			Routed::Taken(id.into())
 		},
 		Some(Decision::Url(url)) => {
 			let focus = app.session.focus_id().unwrap_or_default();
-			if !crate::view::routed_link(app, focus, &url, Modifiers::default()) {
-				crate::view::follow_link(app, focus, &url, Modifiers::default(), false);
+			let mods = Modifiers::default();
+			let source = crate::view::LinkOrigin::InApp;
+			if !crate::view::routed_link(app, focus, &url, mods, source) {
+				crate::view::follow_link(app, focus, &url, mods, false, source);
 			}
-			return Opened::Routed;
+			Routed::Taken(Opened::Routed)
 		},
 		Some(Decision::Path { path, how }) => {
 			open.file.path = PathBuf::from(path);
-			open.file.path = resolve(app, &open.file);
 			if let Some(how) = how.and_then(|h| plugins::how(&h, app.session.focus_id())) {
 				open.how = how;
 			}
+			Routed::Elsewhere(open)
 		},
-		Some(Decision::Handled) => return Opened::Routed,
+		Some(Decision::Handled) => Routed::Taken(Opened::Routed),
 	}
-	// A glimpse from the Files pane, the palette or the like keeps showing
-	// the source; a link's shows the page as it always did.
-	let pages = origin == plugins::Origin::Link || open.how != Where::Glimpse;
-	open_resolved(app, open, pages).into()
-}
-
-/// A link whose plugin route was already tried.
-pub(in crate::view) fn open_link(app: &mut Tern, open: Open) -> Option<u64> {
-	open_with_policy(app, open, true)
 }
 
 /// The `how` name (`req.how` of `tern.route.open`) of `how`.
@@ -91,8 +146,9 @@ pub(super) const fn how_name(how: Where) -> &'static str {
 /// Opens `open.file` per `open.how`; returns the block showing it (`None`
 /// when its host is not attached, or it is a directory, which the file
 /// tree shows instead).
-pub fn open(app: &mut Tern, open: Open) -> Option<u64> {
-	open_with_policy(app, open, false)
+pub fn open(app: &mut Tern, mut open: Open) -> Option<u64> {
+	open.file.path = resolve(app, &open.file);
+	open_resolved(app, open, false)
 }
 
 /// An open of this machine's file asked for while its daemon could still
@@ -117,12 +173,10 @@ pub fn open_held(app: &mut Tern) {
 	}
 }
 
-fn open_with_policy(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
-	open.file.path = resolve(app, &open.file);
-	open_resolved(app, open, pages)
-}
-
-fn open_resolved(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
+/// [`open`] of a file already identified ([`resolve`], [`look_up`]), the
+/// plugins not asked; with `pages` an HTML file opens as a page where this
+/// build shows them ([`SHOWS_PAGES`](crate::session::SHOWS_PAGES)).
+pub(in crate::view) fn open_resolved(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
 	// Every way of opening ends here: the system's (`--open-file`, Finder)
 	// come before the first frame.
 	#[cfg(native)]
@@ -134,7 +188,7 @@ fn open_resolved(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
 	// On the phone a file opens as a page over where it was asked for.
 	open.how = phone::how(app, open.how);
 	let page = pages
-		&& open.file.host == crate::session::hosts::LOCAL
+		&& crate::session::SHOWS_PAGES
 		&& open.line.is_none()
 		&& matches!(T::from_path(&open.file.path), Some(T::Html | T::Xhtml));
 	if matches!(open.how, Where::Default | Where::Preview | Where::Replace(_)) && open.line.is_none()
@@ -142,7 +196,7 @@ fn open_resolved(app: &mut Tern, mut open: Open, pages: bool) -> Option<u64> {
 		// A block already showing this file should keep its notebook kernel,
 		// database connection, disassembler state, or website store.
 		let path = &open.file.path;
-		let url = page.then(|| stencil_os::path::file_url(path)).flatten();
+		let url = page.then(|| paths::page_url(&open.file)).flatten();
 		let existing = app
 			.session
 			.tabs
@@ -280,15 +334,31 @@ pub(super) fn inspect_routes(app: &mut Tern) {
 		.iter()
 		.filter_map(|(&id, r)| {
 			let b = app.session.pane(id)?.file()?;
-			(!r.reading && files.is_linked(b.file.host)).then(|| (id, r.epoch, b.file.clone()))
+			(!r.reading && files.is_linked(b.file.host)).then(|| (id, *r, b.file.clone()))
 		})
 		.collect();
-	for (id, epoch, file) in requests {
+	for (id, Route { epoch, page, .. }, file) in requests {
 		app.files
 			.routes
 			.get_mut(&id)
 			.expect("pending route")
 			.reading = true;
+		// A page's address takes the path the host's hub makes of its `~`.
+		if page && !crate::session::hosts::on_this_machine(file.host) && file.path.starts_with("~") {
+			let host = file.host;
+			fetch::locate(app, &file, move |app, path| {
+				let Some(route) = app.files.routes.get_mut(&id).filter(|r| r.epoch == epoch) else {
+					return;
+				};
+				route.reading = false;
+				route.page = path.is_some();
+				if let Some(path) = path {
+					app.session.move_file(id, &FileRef { host, path });
+				}
+				app.render();
+			});
+			continue;
+		}
 		read_through(
 			app,
 			ReadOwner::Viewer(id),
@@ -335,17 +405,15 @@ fn bind_target(app: &mut Tern, id: u64, file: FileRef, route: Route, head: Optio
 		profiler::ProfileBlock,
 		sqlite::{SqliteBlock, Start, Startup, Target},
 	};
+	let ty = T::detect(&file.path, None, head.unwrap_or_default());
+	let kind = target_for_head(&file.path, ty, head, route.at_line, &app.session.settings.sqlite);
+	let page = route.page && head.is_some() && matches!(ty, Some(T::Html | T::Xhtml));
+	let url = page.then(|| paths::page_url(&file)).flatten();
+	let dir = file.dir();
 	let path = file.path;
-	let ty = T::detect(&path, None, head.unwrap_or_default());
-	let kind = target_for_head(&path, ty, head, route.at_line, &app.session.settings.sqlite);
-	let body = if route.page && head.is_some() && matches!(ty, Some(T::Html | T::Xhtml)) {
-		let Some(url) = stencil_os::path::file_url(&path) else {
-			return;
-		};
+	let body = if let Some(url) = url {
 		use stencil_kit::browser::{Page, Tabs};
-		let profile = app
-			.session
-			.new_page_profile(path.parent().unwrap_or(&path), file.host);
+		let profile = app.session.new_page_profile(&dir, file.host);
 		Body::Browser(Tabs::new(Page { profile, ..Page::new(url) }))
 	} else if !route.at_line
 		&& route.how != Where::Glimpse
@@ -778,26 +846,33 @@ pub fn removed(app: &mut Tern, file: &FileRef) {
 /// Moves file block `id`'s caret to `line`, `col` (0-based) and shows it.
 pub fn goto(app: &mut Tern, id: u64, line: u32, col: u32) {
 	nav::record_current(app);
-	let Tern { ui, stage, files, session, .. } = app;
-	let Some(handle) = stage.registered::<stencil_editor::FileHandle>(id).copied() else {
-		return;
+	let moved = {
+		let Tern { ui, stage, files, session, .. } = app;
+		let Some(handle) = stage.registered::<stencil_editor::FileHandle>(id).copied() else {
+			return;
+		};
+		// A text still loading may not hold the line yet: the target waits
+		// for the whole text (sync applies it).
+		let doc = session
+			.pane(id)
+			.and_then(Pane::file)
+			.and_then(|b| files.doc_of(&b.file))
+			.filter(|d| d.load == Load::Ready)
+			.and_then(|d| d.text.clone());
+		match doc {
+			Some(doc) => {
+				handle.with_view(ui, |ui, view| view.goto(ui, &doc.borrow(), line, col));
+				true
+			},
+			None => {
+				if let Some(block) = session.pane_mut(id).and_then(Pane::file_mut) {
+					block.goto = Some((line, col));
+				}
+				false
+			},
+		}
 	};
-	// A text still loading may not hold the line yet: the target waits
-	// for the whole text (sync applies it).
-	let doc = session
-		.pane(id)
-		.and_then(Pane::file)
-		.and_then(|b| files.doc_of(&b.file))
-		.filter(|d| d.load == Load::Ready)
-		.and_then(|d| d.text.clone());
-	match doc {
-		Some(doc) => {
-			handle.with_view(ui, |ui, view| view.goto(ui, &doc.borrow(), line, col));
-		},
-		None => {
-			if let Some(block) = session.pane_mut(id).and_then(Pane::file_mut) {
-				block.goto = Some((line, col));
-			}
-		},
+	if moved {
+		super::code_host::selection_changed(app, id);
 	}
 }
