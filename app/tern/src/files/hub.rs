@@ -964,7 +964,7 @@ enum Msg {
 		/// Save As: the new path.
 		to:      Option<PathBuf>,
 		/// What happened.
-		result:  Result<disk::Written, SaveFailure>,
+		result:  Result<(Rope, disk::Written), SaveFailure>,
 	},
 	/// Watched files changed.
 	#[cfg_attr(
@@ -1161,11 +1161,18 @@ impl Outside {
 /// A window's copy of a buffer.
 struct Replica {
 	/// Its id: the origin of its changes.
-	id:   u64,
+	id:      u64,
 	/// The connection showing it (`None` while it is away).
-	conn: Option<u64>,
+	conn:    Option<u64>,
+	/// The connection its text is on the way to ([`State::attach`]), unless
+	/// that may have closed it since ([`State::close`]).
+	opening: Option<u64>,
+	/// The version of the first text sent to it, and whether that was clean
+	/// ([`State::attach`]): its window may lack any later change until it is
+	/// live.
+	sent:    Option<(u64, bool)>,
 	/// The last sequence number applied.
-	seq:  u64,
+	seq:     u64,
 }
 
 /// A logged change.
@@ -1296,8 +1303,10 @@ struct Entry {
 	lossy:       bool,
 	/// The disk the buffer last matched (`None`: a new file).
 	disk:        Option<Disk>,
-	/// The version that matched it (`None`: dirty since opened).
+	/// The latest version known to match the disk.
 	clean:       Option<u64>,
+	/// Saved text, sharing unchanged rope nodes with the working copy.
+	saved_text:  Option<Rope>,
 	/// Its text came from a journal.
 	restored:    bool,
 	/// This user may not write the file.
@@ -1373,6 +1382,7 @@ impl Entry {
 			lossy: false,
 			disk: None,
 			clean: Some(0),
+			saved_text: None,
 			restored: false,
 			read_only: false,
 			seen: None,
@@ -1408,6 +1418,17 @@ impl Entry {
 	/// The buffer matches the disk.
 	fn is_clean(&self) -> bool {
 		self.clean == Some(self.version())
+	}
+
+	/// Reuses a saved checkpoint only while it still describes this file.
+	fn matches_saved_text(&self) -> bool {
+		self.disk.is_some()
+			&& self.clean.is_some()
+			&& self.seen.is_none()
+			&& self
+				.saved_text
+				.as_ref()
+				.is_some_and(|text| text == &self.rope)
 	}
 
 	/// When its changed file counts as rested and the buffer is compared
@@ -1532,6 +1553,15 @@ impl Entry {
 	/// Whether a window shows it.
 	fn shown(&self) -> bool {
 		self.replicas.iter().any(|r| r.conn.is_some())
+	}
+
+	/// When it expires: [`LINGER`] after the last window left it, unless it
+	/// has unsaved text or is on its way to a window.
+	fn expires_at(&self) -> Option<Instant> {
+		self
+			.idle_since
+			.filter(|_| self.is_clean() && self.attaching == 0)
+			.map(|at| at + LINGER)
 	}
 
 	/// Applies and logs the sequenced edit, keeping the language server in
@@ -1799,12 +1829,11 @@ impl State {
 			.files
 			.values()
 			.flat_map(|e| {
-				let linger = e.idle_since.filter(|_| e.is_clean()).map(|at| at + LINGER);
 				[
 					e.settled_at(),
 					e.journal_at.filter(|_| !e.journaling),
 					e.save_at.filter(|_| !e.saving),
-					linger,
+					e.expires_at(),
 				]
 			})
 			.flatten()
@@ -1852,8 +1881,7 @@ impl State {
 				e.loading.is_none()
 					&& !e.saving
 					&& !e.journaling
-					&& e.is_clean()
-					&& e.idle_since.is_some_and(|at| at + LINGER <= now)
+					&& e.expires_at().is_some_and(|at| at <= now)
 			})
 			.map(|(&h, _)| h)
 			.collect();
@@ -2039,6 +2067,9 @@ impl State {
 			for replica in &mut entry.replicas {
 				if replica.conn == Some(conn) {
 					replica.conn = None;
+				}
+				if replica.opening == Some(conn) {
+					replica.opening = None;
 				}
 			}
 			if let Some(waiters) = &mut entry.loading {
@@ -2238,7 +2269,7 @@ impl State {
 					}),
 				}
 			},
-			Request::Close { handle } => self.close(conn, handle),
+			Request::Close { handle, replica, unseen } => self.close(conn, handle, replica, unseen),
 			Request::Stage { handle, hunk } => {
 				if !self.may_edit(conn, handle) {
 					return;
@@ -2402,8 +2433,7 @@ impl State {
 									};
 									let version = entry.server.commit(changes.clone());
 									entry.apply(&self.lsp, version, REPLACE, 0, changes.clone());
-									self.after_edit(handle);
-									self.broadcast(handle, &Reply::Edited {
+									self.broadcast_edit(handle, &Reply::Edited {
 										handle,
 										version,
 										origin: REPLACE,
@@ -2453,6 +2483,19 @@ impl State {
 				}
 			},
 			Request::Format { id, path, text, selection, command } => {
+				if !self
+					.conns
+					.get(&conn)
+					.is_some_and(|c| c.access == Access::Edit)
+				{
+					sink.send(Reply::Formatted {
+						id,
+						text: None,
+						formatter: String::new(),
+						error: Some("read-only".to_owned()),
+					});
+					return;
+				}
 				let to = sink.clone();
 				self.pool.run(move || {
 					let full = expand_home(&path);
@@ -2669,8 +2712,7 @@ impl State {
 				if !changes.is_empty() {
 					let version = entry.server.commit(changes.clone());
 					entry.apply(&self.lsp, version, DISK, 0, changes.clone());
-					self.after_edit(handle);
-					self.broadcast(handle, &Reply::Edited {
+					self.broadcast_edit(handle, &Reply::Edited {
 						handle,
 						version,
 						origin: DISK,
@@ -2770,9 +2812,13 @@ impl State {
 		let replica = self.replica();
 		if let Some(&handle) = self.paths.get(&path) {
 			let entry = self.files.get_mut(&handle).expect("paths name open files");
-			entry
-				.replicas
-				.push(Replica { id: replica, conn: None, seq: 0 });
+			entry.replicas.push(Replica {
+				id:      replica,
+				conn:    None,
+				opening: Some(conn),
+				sent:    None,
+				seq:     0,
+			});
 			entry.idle_since = None;
 			// Reopened (Undo) before its deletion ran: it stays.
 			entry.delete = false;
@@ -2794,9 +2840,13 @@ impl State {
 			// A new file: an empty buffer that matches the missing file.
 			let mut entry = Entry::new(path.clone(), Rope::new(), TextMeta::default());
 			entry.read_only = !creatable(&path);
-			entry
-				.replicas
-				.push(Replica { id: replica, conn: Some(conn), seq: 0 });
+			entry.replicas.push(Replica {
+				id:      replica,
+				conn:    Some(conn),
+				opening: None,
+				sent:    None,
+				seq:     0,
+			});
 			let meta = entry.meta(access);
 			self.files.insert(handle, entry);
 			self.send(conn, Reply::Meta { id, handle, replica, meta, version: 0, size: 0 });
@@ -2806,6 +2856,7 @@ impl State {
 				text: Rope::new(),
 				done: 0,
 				last: true,
+				replica,
 			});
 			// Untracked, but `git add` after its first save changes that.
 			self.read_git([handle]);
@@ -2814,9 +2865,13 @@ impl State {
 		let mut entry = Entry::new(path.clone(), Rope::new(), TextMeta::default());
 		entry.note = note;
 		entry.loading = Some(vec![Waiter { conn, id, replica, opener: true }]);
-		entry
-			.replicas
-			.push(Replica { id: replica, conn: Some(conn), seq: 0 });
+		entry.replicas.push(Replica {
+			id:      replica,
+			conn:    Some(conn),
+			opening: None,
+			sent:    None,
+			seq:     0,
+		});
 		let public = entry.public();
 		self.files.insert(handle, entry);
 		let Some(sink) = self.conns.get(&conn).map(|c| c.sink.clone()) else {
@@ -2864,6 +2919,7 @@ impl State {
 		entry.disk = Some(loaded.disk);
 		entry.read_only = loaded.read_only;
 		entry.clean = Some(0);
+		entry.saved_text = Some(entry.rope.snapshot());
 		let recheck = std::mem::take(&mut entry.recheck);
 		for waiter in waiters {
 			if waiter.opener {
@@ -3000,6 +3056,10 @@ impl State {
 			return;
 		};
 		entry.attaching += 1;
+		let sent = (entry.version(), entry.is_clean());
+		if let Some(r) = entry.replicas.iter_mut().find(|r| r.id == replica) {
+			r.sent.get_or_insert(sent);
+		}
 		let meta = entry.meta(c.access);
 		let (rope, version, sink, tx) =
 			(entry.rope.snapshot(), entry.version(), c.sink.clone(), self.tx.clone());
@@ -3013,7 +3073,7 @@ impl State {
 			if let Some(outside) = outside {
 				sink.send(outside.reply(handle, version));
 			}
-			stream(&rope, handle, &sink);
+			stream(&rope, handle, replica, &sink);
 			let _ = tx.send(Msg::Attached { handle, conn, replica, version, path });
 		});
 	}
@@ -3028,22 +3088,27 @@ impl State {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
+		let Some(at) = entry.replicas.iter().position(|r| r.id == replica) else {
+			// Closed meanwhile.
+			return;
+		};
 		if version < entry.log_base() {
 			// Too much changed meanwhile: stream a newer snapshot.
 			self.attach(handle, conn, 0, replica);
 			return;
 		}
-		if let Some(r) = entry.replicas.iter_mut().find(|r| r.id == replica) {
-			r.conn = Some(conn);
-		} else {
-			return;
+		let r = &mut entry.replicas[at];
+		r.conn = Some(conn);
+		if r.opening.take().is_some() {
+			// The last window showing it may have closed it meanwhile.
+			entry.idle_since = None;
 		}
 		let entry = &self.files[&handle];
 		for logged in entry.log.iter().filter(|l| l.version > version) {
 			self.send(conn, edited(handle, logged));
 		}
-		// Renamed while the text went out.
-		if entry.public() != path
+		// Renamed or became clean while the text went out.
+		if (entry.public() != path || entry.is_clean() && entry.version() > version)
 			&& let Some(replica) = entry.replicas.iter().find(|r| r.id == replica)
 		{
 			self.tell_meta(handle, entry, replica);
@@ -3093,7 +3158,7 @@ impl State {
 		for logged in entry.log.iter().filter(|l| l.version > version) {
 			self.send(conn, edited(handle, logged));
 		}
-		if entry.public() != path
+		if (entry.public() != path || entry.note.is_none() && entry.is_clean())
 			&& let Some(replica) = entry.replicas.iter().find(|r| r.id == replica)
 		{
 			self.tell_meta(handle, entry, replica);
@@ -3159,8 +3224,7 @@ impl State {
 		};
 		let version = entry.server.commit(changes.clone());
 		entry.apply(&self.lsp, version, origin, seq, changes.clone());
-		self.after_edit(handle);
-		self.broadcast(handle, &Reply::Edited { handle, version, origin, seq, changes });
+		self.broadcast_edit(handle, &Reply::Edited { handle, version, origin, seq, changes });
 	}
 
 	/// Puts the text a window gave back into note `handle` where the buffer
@@ -3203,27 +3267,46 @@ impl State {
 			at:      (!given.pending && entry.rope == given.text).then_some(version),
 		});
 		if let Some(edited) = edited {
-			self.after_edit(handle);
-			self.broadcast(handle, &edited);
+			self.broadcast_edit(handle, &edited);
 		}
 		self.send(given.conn, Reply::Resumed { id: given.id, handle, version });
 	}
 
-	/// Schedules the save of a note that changed, or the journal of
-	/// another buffer (a note in conflict is one).
-	fn after_edit(&mut self, handle: u64) {
+	/// Publishes clean metadata only after replicas have the matching edit.
+	fn broadcast_edit(&mut self, handle: u64, reply: &Reply) {
+		let became_clean = self.after_edit(handle);
+		self.broadcast(handle, reply);
+		if became_clean {
+			self.broadcast_meta(handle);
+		}
+	}
+
+	/// Schedules autosave or journaling unless the edit restored the saved text.
+	fn after_edit(&mut self, handle: u64) -> bool {
 		let Some(entry) = self.files.get_mut(&handle) else {
-			return;
+			return false;
 		};
+		let became_clean = !entry.is_clean() && !entry.saving && entry.matches_saved_text();
+		if became_clean {
+			entry.clean = Some(entry.version());
+			entry.saved_text = Some(entry.rope.snapshot());
+			entry.restored = false;
+			if entry.journaled.take().is_some()
+				&& let Some(dir) = &self.journals
+			{
+				journal::remove(dir, &entry.journal_path());
+			}
+		}
 		if entry.note.is_some() && !entry.disputed() {
 			entry.save_at = (!entry.is_clean()).then(|| Instant::now() + AUTOSAVE);
-			return;
+			return became_clean;
 		}
 		entry.journal_at = if entry.is_clean() || self.journals.is_none() {
 			None
 		} else {
 			Some(Instant::now() + JOURNAL_AFTER)
 		};
+		became_clean
 	}
 
 	/// Writes `handle`'s journal on a worker.
@@ -3298,7 +3381,7 @@ impl State {
 		let (version, conn, tx) = (entry.version(), save.conn, self.tx.clone());
 		self.pool.run(move || {
 			let (to, result) = match job.run() {
-				Ok((target, written)) => ((!job.same).then_some(target), Ok(written)),
+				Ok((target, written)) => ((!job.same).then_some(target), Ok((job.rope, written))),
 				Err(error) => {
 					match &error {
 						SaveFailure::Changed(disk) => {
@@ -3326,14 +3409,14 @@ impl State {
 		conn: u64,
 		own: bool,
 		to: Option<PathBuf>,
-		result: Result<disk::Written, SaveFailure>,
+		result: Result<(Rope, disk::Written), SaveFailure>,
 	) {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
 		entry.saving = false;
 		match result {
-			Ok(written) => {
+			Ok((text, written)) => {
 				tracing::debug!(id = handle, path = %to.as_ref().unwrap_or(&entry.path).display(),
 					bytes = written.disk.size, "file saved");
 				let disputed = entry.disputed();
@@ -3351,7 +3434,13 @@ impl State {
 					}
 				}
 				entry.disk = Some(written.disk);
-				entry.clean = Some(version);
+				let returned_to_saved = version != entry.version() && text == entry.rope;
+				entry.clean = Some(if returned_to_saved {
+					entry.version()
+				} else {
+					version
+				});
+				entry.saved_text = Some(text);
 				entry.restored = false;
 				entry.seen = None;
 				if entry.is_clean() {
@@ -3410,6 +3499,9 @@ impl State {
 					}
 				} else {
 					self.broadcast(handle, &Reply::Saved { handle, version, disk: written.disk });
+					if returned_to_saved {
+						self.broadcast_meta(handle);
+					}
 				}
 				if let Some(entry) = self.files.get(&handle)
 					&& entry.note.is_none()
@@ -3872,7 +3964,9 @@ impl State {
 		// it may be now.
 		let journaled = entry.note.is_some() && entry.restored && !entry.disputed();
 		match check {
-			Check::Unchanged if journaled => self.after_edit(handle),
+			Check::Unchanged if journaled => {
+				self.after_edit(handle);
+			},
 			Check::Modified(disk) if journaled => self.dispute(handle, disk),
 			Check::Unchanged => {},
 			Check::Touched(disk) => {
@@ -3884,10 +3978,14 @@ impl State {
 				// A restored journal already saved, or another program wrote
 				// what the buffer holds: its windows learn it is clean. Its
 				// text did not come from there, as with a save.
+				if entry.disk.is_none_or(|before| before.hash != disk.hash) {
+					entry.saved_text = None;
+				}
 				entry.follows(disk);
 				entry.saved_since = true;
 				if entry.version() == version {
 					entry.clean = Some(version);
+					entry.saved_text = Some(entry.rope.snapshot());
 					entry.restored = false;
 					entry.seen = None;
 					entry.journal_at = None;
@@ -3983,6 +4081,7 @@ impl State {
 		entry.apply(&self.lsp, version, DISK, 0, changes.clone());
 		entry.follows(disk);
 		entry.clean = Some(version);
+		entry.saved_text = Some(entry.rope.snapshot());
 		entry.restored = false;
 		entry.seen = None;
 		entry.journal_at = None;
@@ -4005,15 +4104,38 @@ impl State {
 		});
 	}
 
-	/// Connection `conn` closed `handle`: the last window closing it drops
-	/// the buffer.
-	fn close(&mut self, conn: u64, handle: u64) {
+	/// Connection `conn` closed its copy `replica` of `handle`: the last
+	/// window closing it drops the buffer, unless its text was `unseen`.
+	///
+	/// An older window names no copy (0): all it shows go. One on its way may
+	/// be a later one it still wants, so it stays, but does not keep the buffer
+	/// from expiring.
+	fn close(&mut self, conn: u64, handle: u64, replica: u64, unseen: bool) {
 		let Some(entry) = self.files.get_mut(&handle) else {
 			return;
 		};
-		entry.replicas.retain(|r| r.conn != Some(conn));
-		if let Some(waiters) = &mut entry.loading {
-			waiters.retain(|w| w.conn != conn);
+		// Nobody was asked about unsaved changes the window did not show, so the
+		// buffer lingers.
+		let mut early = unseen;
+		if replica == 0 {
+			entry.replicas.retain(|r| r.conn != Some(conn));
+			for r in &mut entry.replicas {
+				r.opening = r.opening.filter(|&c| c != conn);
+			}
+			if let Some(waiters) = &mut entry.loading {
+				waiters.retain(|w| w.conn != conn);
+			}
+		} else {
+			let own = |r: &Replica| r.id == replica && r.conn.or(r.opening) == Some(conn);
+			let Some(at) = entry.replicas.iter().position(own) else {
+				return;
+			};
+			// Not live yet, it lacks what changed since its text was sent.
+			let gone = entry.replicas.remove(at);
+			early |= gone.conn.is_none() && gone.sent != Some((entry.version(), entry.is_clean()));
+			if let Some(waiters) = &mut entry.loading {
+				waiters.retain(|w| w.replica != replica);
+			}
 		}
 		// A note in conflict stays, in both texts, for the next window.
 		let last = entry.replicas.is_empty() && entry.loading.is_none() && !entry.disputed();
@@ -4026,7 +4148,7 @@ impl State {
 			if !entry.saving {
 				self.start_save(handle, SaveRequest::auto());
 			}
-		} else if last && !entry.saving {
+		} else if last && !early && !entry.saving {
 			self.drop_entry(handle);
 		} else if !entry.shown() && entry.idle_since.is_none() {
 			entry.idle_since = Some(Instant::now());
@@ -4211,6 +4333,7 @@ impl State {
 					Ok((_, written)) => {
 						entry.disk = Some(written.disk);
 						entry.clean = Some(version);
+						entry.saved_text = Some(entry.rope.snapshot());
 						entry.restored = false;
 						entry.save_at = None;
 						entry.journal_at = None;
@@ -4369,9 +4492,9 @@ fn edited(handle: u64, logged: &Logged) -> Reply {
 	}
 }
 
-/// Streams `rope` to `sink` in [`CHUNK`]s, the last marked: slices that
-/// share the buffer's leaves (no copy for in-process windows).
-fn stream(rope: &Rope, handle: u64, sink: &Sink) {
+/// Streams `rope` to `replica`'s `sink` in [`CHUNK`]s, the last marked: slices
+/// that share the buffer's leaves (no copy for in-process windows).
+fn stream(rope: &Rope, handle: u64, replica: u64, sink: &Sink) {
 	let size = rope.len();
 	let mut offset = 0;
 	loop {
@@ -4383,7 +4506,14 @@ fn stream(rope: &Rope, handle: u64, sink: &Sink) {
 		};
 		let last = end >= size;
 		let text = rope.slice(offset..end);
-		sink.send(Reply::Chunk { handle, offset: offset as u64, text, done: end as u64, last });
+		sink.send(Reply::Chunk {
+			handle,
+			offset: offset as u64,
+			text,
+			done: end as u64,
+			last,
+			replica,
+		});
 		if last {
 			return;
 		}
@@ -4477,7 +4607,7 @@ fn load(path: &Path, public: &str, handle: u64, opener: &Opener) -> Result<Loade
 			});
 		}
 		let len = text.len() as u64;
-		let chunk = Reply::Chunk { handle, offset, text, done: read, last };
+		let chunk = Reply::Chunk { handle, offset, text, done: read, last, replica: opener.replica };
 		offset += len;
 		if last {
 			let lossy = decoder.lossy();
@@ -4726,13 +4856,20 @@ mod tests {
 	use std::{
 		collections::VecDeque,
 		path::{Path, PathBuf},
-		sync::Arc,
+		sync::{Arc, atomic::AtomicU64},
+		time::Duration,
 	};
 
+	use parking_lot::Mutex;
+
 	use super::{
-		Access, Check, CheckKind, Disk, Entry, Error, Going, Landed, Msg, Notes, Pool, Rename,
-		Replica, Reply, Request, Rope, SaveFailure, SaveRequest, Sink, State, TextMeta, creatable,
-		resolve, search_root,
+		Access, ChangeSet, Check, CheckKind, Disk, Entry, Error, Going, Hub, Landed, Msg, Notes,
+		Pool, Rename, Replica, Reply, Request, Rope, SaveFailure, SaveRequest, Sink, State, TextMeta,
+		creatable, resolve, search_root,
+	};
+	use crate::{
+		files::client::{FileEvent, Files},
+		session::{file::FileRef, hosts::LOCAL},
 	};
 
 	/// A hub's state with window 1, what that hears, and buffer 42 of
@@ -4751,9 +4888,13 @@ mod tests {
 		entry.clean = Some(0);
 		entry.saved_since = true;
 		entry.unsaid = true;
-		entry
-			.replicas
-			.push(Replica { id: 7, conn: Some(1), seq: 0 });
+		entry.replicas.push(Replica {
+			id:      7,
+			conn:    Some(1),
+			opening: None,
+			sent:    None,
+			seq:     0,
+		});
 		state.files.insert(42, entry);
 		state.paths.insert(path.clone(), 42);
 		state.renames.push_back(Rename {
@@ -4966,6 +5107,645 @@ mod tests {
 		assert_eq!(
 			resolve(&missing, false).expect_err("missing").kind(),
 			std::io::ErrorKind::NotFound
+		);
+	}
+
+	/// The buffer the tests of idle buffers open.
+	const SHOWN: u64 = 42;
+
+	/// A hub's state with windows 1 and 2, what its workers report, and the
+	/// path of the clean buffer [`SHOWN`], which no window shows yet.
+	fn unshown() -> (State, flume::Receiver<Msg>, PathBuf) {
+		let (tx, told) = flume::unbounded();
+		let mut state = State::new(tx, Pool::start(1).unwrap(), None, None, Notes::new(None));
+		for conn in [1, 2] {
+			state.handle(Msg::Join(conn, Access::Edit, Sink::Values(Arc::new(|_| {}))));
+		}
+		let path = PathBuf::from("/gone/shown.txt");
+		let mut entry = Entry::new(path.clone(), Rope::new(), TextMeta::default());
+		entry.disk = Some(at(1));
+		entry.clean = Some(0);
+		state.files.insert(SHOWN, entry);
+		state.paths.insert(path.clone(), SHOWN);
+		(state, told, path)
+	}
+
+	/// Window `conn` asks for [`SHOWN`]: its replica, the text on its way.
+	fn opens(state: &mut State, conn: u64, path: &Path) -> u64 {
+		state.resolved(conn, conn, Ok((path.to_owned(), true)), None, None);
+		state.files[&SHOWN].replicas.last().expect("just opened").id
+	}
+
+	/// The text a window asked for has arrived there.
+	fn arrives(state: &mut State, told: &flume::Receiver<Msg>) {
+		let msg = told
+			.recv_timeout(Duration::from_secs(10))
+			.expect("the text went out");
+		assert!(matches!(msg, Msg::Attached { .. }));
+		state.handle(msg);
+	}
+
+	/// Two minutes pass: every buffer whose idle time is up goes.
+	fn lingers(state: &mut State) {
+		for entry in state.files.values_mut() {
+			if let Some(at) = &mut entry.idle_since {
+				*at -= super::LINGER;
+			}
+		}
+		state.timers();
+	}
+
+	/// Window 1 closes the file while its text is on the way to window 2, and
+	/// two minutes pass before or after it gets there.
+	#[test]
+	fn a_buffer_opened_as_another_window_closes_it_is_not_idle() {
+		for arrived in [true, false] {
+			let (mut state, told, path) = unshown();
+			let first = opens(&mut state, 1, &path);
+			arrives(&mut state, &told);
+			opens(&mut state, 2, &path);
+			state.request(1, Request::Close { handle: SHOWN, replica: first, unseen: false });
+			if arrived {
+				arrives(&mut state, &told);
+			}
+			lingers(&mut state);
+			assert!(state.files.contains_key(&SHOWN), "dropped under window 2, arrived: {arrived}");
+		}
+	}
+
+	/// A window that closes the file before its text came does not hold it,
+	/// whether the hub knows the text went out or not. Unsaved text, which it
+	/// was not asked about, stays.
+	#[test]
+	fn a_buffer_closed_while_still_opening_is_idle() {
+		for (clean, arrived) in [(false, true), (false, false), (true, true), (true, false)] {
+			let (mut state, told, path) = unshown();
+			if !clean {
+				state.files.get_mut(&SHOWN).unwrap().clean = None;
+			}
+			let replica = opens(&mut state, 2, &path);
+			if arrived {
+				arrives(&mut state, &told);
+			}
+			state.request(2, Request::Close { handle: SHOWN, replica, unseen: true });
+			if !arrived {
+				arrives(&mut state, &told);
+			}
+			let left = state.files.get(&SHOWN).map(|e| e.replicas.len());
+			assert_eq!(left, Some(0), "clean: {clean}, arrived: {arrived}");
+			lingers(&mut state);
+			let stays = state.files.contains_key(&SHOWN);
+			assert_eq!(stays, !clean, "clean: {clean}, arrived: {arrived}");
+		}
+	}
+
+	/// The buffer changes as its text goes out to window 2, or is unsaved from
+	/// then on, or changed too much to catch up, so that a newer text goes out:
+	/// window 2 showed no such changes, and they stay as it closes the file,
+	/// the last to do so.
+	#[test]
+	fn unsaved_text_made_as_a_window_opens_the_file_stays() {
+		let changes: [fn(&mut State, &flume::Receiver<Msg>); 3] = [
+			|state, _| {
+				let changes = ChangeSet::insert(0, 0, "x");
+				state.request(1, Request::Edit { handle: SHOWN, base: 0, seq: 1, changes });
+			},
+			|state, _| state.files.get_mut(&SHOWN).expect("shown").clean = None,
+			|state, told| {
+				let entry = state.files.get_mut(&SHOWN).expect("shown");
+				entry.server.commit(ChangeSet::insert(0, 0, "x"));
+				entry.rope = Rope::from("x");
+				arrives(state, told);
+				assert_eq!(state.files[&SHOWN].attaching, 1, "a newer text is on its way");
+			},
+		];
+		let kept = changes.map(|change| {
+			let (mut state, told, path) = unshown();
+			let first = opens(&mut state, 1, &path);
+			arrives(&mut state, &told);
+			let replica = opens(&mut state, 2, &path);
+			change(&mut state, &told);
+			state.request(1, Request::Close { handle: SHOWN, replica: first, unseen: false });
+			state.request(2, Request::Close { handle: SHOWN, replica, unseen: false });
+			arrives(&mut state, &told);
+			lingers(&mut state);
+			state.files.contains_key(&SHOWN)
+		});
+		assert_eq!(kept, [true; 3]);
+	}
+
+	/// The text on its way to a copy closed since is not sent again, though it
+	/// is too old to catch up: a later copy would take it for its own.
+	#[test]
+	fn a_closed_copy_is_sent_no_newer_text() {
+		let (mut state, told, path) = unshown();
+		let replica = opens(&mut state, 1, &path);
+		state.request(1, Request::Close { handle: SHOWN, replica, unseen: true });
+		let entry = state.files.get_mut(&SHOWN).expect("it lingers");
+		// A change its log no longer has.
+		entry.server.commit(ChangeSet::insert(0, 0, "x"));
+		entry.rope = Rope::from("x");
+		arrives(&mut state, &told);
+		assert_eq!(state.files[&SHOWN].attaching, 0, "another text is on its way");
+	}
+
+	#[test]
+	fn a_window_cannot_close_the_copy_of_another() {
+		for arrived in [true, false] {
+			let (mut state, told, path) = unshown();
+			let replica = opens(&mut state, 1, &path);
+			if arrived {
+				arrives(&mut state, &told);
+			}
+			state.request(2, Request::Close { handle: SHOWN, replica, unseen: false });
+			if !arrived {
+				arrives(&mut state, &told);
+			}
+			let entry = &state.files[&SHOWN];
+			let left: Vec<_> = entry.replicas.iter().map(|r| (r.id, r.conn)).collect();
+			assert_eq!(left, [(replica, Some(1))], "arrived: {arrived}");
+			assert!(entry.idle_since.is_none(), "arrived: {arrived}");
+		}
+	}
+
+	/// A hub stepped by hand, for the order of what it hears.
+	struct Stepped {
+		/// What windows link to.
+		hub:   Arc<Hub>,
+		/// Its state.
+		state: State,
+		/// What it has yet to hear.
+		rx:    flume::Receiver<Msg>,
+		/// Its windows name the copy they close; older ones do not.
+		named: bool,
+		/// The end of a text does not reach the windows that join.
+		cut:   bool,
+		/// Two texts reach the windows that join piece by piece in turn.
+		mixed: bool,
+	}
+
+	impl Stepped {
+		fn new(named: bool) -> Self {
+			let (tx, rx) = flume::unbounded();
+			let hub = Hub { tx: tx.clone(), thread: None, next_conn: AtomicU64::new(1) };
+			let state = State::new(tx, Pool::start(1).unwrap(), None, None, Notes::new(None));
+			Self { hub: Arc::new(hub), state, rx, named, cut: false, mixed: false }
+		}
+
+		fn window(&self) -> Files {
+			let mut files = Files::new();
+			files.in_process(LOCAL, &self.hub);
+			files
+		}
+
+		/// Holds `file`'s unsaved text as `handle`, as a restart restores it or
+		/// a failed save leaves it.
+		fn restores(&mut self, file: &FileRef, handle: u64) {
+			let unsaved = Rope::from("unsaved text\n");
+			let mut entry = Entry::new(file.path.clone(), unsaved, TextMeta::default());
+			entry.clean = None;
+			self.state.files.insert(handle, entry);
+			self.state.paths.insert(file.path.clone(), handle);
+		}
+
+		fn handle(&mut self, mut msg: Msg) {
+			if let Msg::Request(_, Request::Close { replica, unseen, .. }) = &mut msg
+				&& !self.named
+			{
+				(*replica, *unseen) = (0, false);
+			}
+			let msg = match msg {
+				Msg::Join(conn, access, sink) if self.cut => {
+					let cut = move |reply| {
+						if !matches!(reply, Reply::Chunk { last: true, .. }) {
+							sink.send(reply);
+						}
+					};
+					Msg::Join(conn, access, Sink::Values(Arc::new(cut)))
+				},
+				Msg::Join(conn, access, sink) if self.mixed => {
+					let texts = Mutex::new(Some(Vec::new()));
+					let mix = move |reply| {
+						let mut texts = texts.lock();
+						let Some(held) = texts.as_mut() else {
+							return sink.send(reply);
+						};
+						held.push(reply);
+						let ended = |r: &&Reply| matches!(r, Reply::Chunk { last: true, .. });
+						if held.iter().filter(ended).count() == 2 {
+							held.sort_by_key(|r| match r {
+								Reply::Chunk { offset, .. } => Some(*offset),
+								_ => None,
+							});
+							texts
+								.take()
+								.into_iter()
+								.flatten()
+								.for_each(|r| sink.send(r));
+						}
+					};
+					Msg::Join(conn, access, Sink::Values(Arc::new(mix)))
+				},
+				msg => msg,
+			};
+			self.state.handle(msg);
+		}
+
+		/// Handles what comes until `count` messages `held` picks came: those.
+		fn hold(&mut self, count: usize, held: fn(&Msg) -> bool) -> Vec<Msg> {
+			let mut kept = Vec::new();
+			while kept.len() < count {
+				let msg = self
+					.rx
+					.recv_timeout(Duration::from_secs(10))
+					.expect("the hub hears more");
+				if held(&msg) {
+					kept.push(msg);
+				} else {
+					self.handle(msg);
+				}
+			}
+			kept
+		}
+
+		/// Handles what comes until `window` hears what `done` accepts; whether
+		/// it did before nothing came any more.
+		fn until(&mut self, window: &mut Files, done: impl Fn(&FileEvent) -> bool) -> bool {
+			loop {
+				if window.poll().any(|event| done(&event)) {
+					return true;
+				}
+				match self.rx.recv_timeout(Duration::from_secs(2)) {
+					Ok(msg) => self.handle(msg),
+					Err(_) => return false,
+				}
+			}
+		}
+
+		/// The `copies` of a file `window` closed come, the one asked for first
+		/// last, and close, once `live` or before: whether its unsaved text, held
+		/// as `handle`, stays.
+		fn keeps(&mut self, window: &mut Files, copies: usize, handle: u64, live: bool) -> bool {
+			for open in self.hold(copies, resolved).into_iter().rev() {
+				self.handle(open);
+			}
+			let texts = self.hold(copies, attached);
+			window.poll().for_each(drop);
+			let closes = self.hold(copies, close);
+			let (first, then) = if live {
+				(texts, closes)
+			} else {
+				(closes, texts)
+			};
+			for msg in first.into_iter().chain(then) {
+				self.handle(msg);
+			}
+			lingers(&mut self.state);
+			self.state.files.contains_key(&handle)
+		}
+
+		/// Whether what `window` types at the start of `doc`, `len` bytes long,
+		/// is saved.
+		fn saves(&mut self, window: &mut Files, doc: u64, len: usize) -> bool {
+			window.edit(doc, &ChangeSet::insert(len, 0, "new "));
+			window.save(doc, None, None);
+			self.until(
+				window,
+				|e| matches!(e, FileEvent::Saved { doc: d, clean: true, .. } if *d == doc),
+			)
+		}
+	}
+
+	const fn resolved(msg: &Msg) -> bool {
+		matches!(msg, Msg::Resolved { .. })
+	}
+
+	const fn loaded(msg: &Msg) -> bool {
+		matches!(msg, Msg::Loaded { .. })
+	}
+
+	const fn attached(msg: &Msg) -> bool {
+		matches!(msg, Msg::Attached { .. })
+	}
+
+	const fn close(msg: &Msg) -> bool {
+		matches!(msg, Msg::Request(_, Request::Close { .. }))
+	}
+
+	/// A file of five bytes.
+	fn five_bytes() -> (tempfile::TempDir, FileRef) {
+		holding("text\n")
+	}
+
+	/// A file holding `text`.
+	fn holding(text: &str) -> (tempfile::TempDir, FileRef) {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let path = dunce::canonicalize(dir.path())
+			.expect("canonical")
+			.join("a.txt");
+		std::fs::write(&path, text).expect("write");
+		(dir, FileRef::local(&path))
+	}
+
+	/// A window closes a file before it hears of it and opens it again: what it
+	/// types there is saved, whichever open resolves first. Windows that name
+	/// no copy had that only when the second one does.
+	#[test]
+	fn a_file_reopened_before_it_came_can_be_edited_and_saved() {
+		let saved = [(true, true), (false, true), (true, false)].map(|(second_first, named)| {
+			let (_dir, file) = five_bytes();
+			let mut hub = Stepped::new(named);
+			let mut other = hub.window();
+			other.open(&file, true);
+			for msg in hub.hold(1, loaded) {
+				hub.handle(msg);
+			}
+			let mut window = hub.window();
+			let gone = window.open(&file, true);
+			window.close(gone);
+			let doc = window.open(&file, true);
+			let mut opens = hub.hold(2, resolved);
+			if second_first {
+				opens.reverse();
+			}
+			for open in opens {
+				hub.handle(open);
+			}
+			let texts = hub.hold(2, attached);
+			// It hears of the first open and lets go of it.
+			window.poll().for_each(drop);
+			for msg in hub.hold(1, close).into_iter().chain(texts) {
+				hub.handle(msg);
+			}
+			hub.saves(&mut window, doc, 5)
+		});
+		assert_eq!(saved, [true; 3]);
+	}
+
+	/// The texts of a closed copy and of the one opened since, longer than a
+	/// piece, come at once, and another window types before the hub hears of
+	/// the close: the later copy takes only its own text, and the change once.
+	#[test]
+	fn a_file_reopened_as_its_first_text_comes_shows_it_once() {
+		let whole = "a line\n".repeat(super::CHUNK / 7 + 2);
+		let (_dir, file) = holding(&whole);
+		let mut hub = Stepped::new(true);
+		let mut other = hub.window();
+		let typing = other.open(&file, true);
+		assert!(hub.until(&mut other, |e| matches!(e, FileEvent::Loaded { .. })));
+		hub.mixed = true;
+		let mut window = hub.window();
+		let gone = window.open(&file, true);
+		window.close(gone);
+		let doc = window.open(&file, true);
+		for open in hub.hold(2, resolved) {
+			hub.handle(open);
+		}
+		for text in hub.hold(2, attached) {
+			hub.handle(text);
+		}
+		other.edit(typing, &ChangeSet::insert(whole.len(), 0, "typed "));
+		for msg in hub.hold(1, |msg| matches!(msg, Msg::Request(_, Request::Edit { .. }))) {
+			hub.handle(msg);
+		}
+		let mut pieces = 0;
+		let mut typed = 0;
+		for event in window.poll() {
+			match event {
+				FileEvent::Chunk { text, .. } => pieces += text.len(),
+				FileEvent::Edited { .. } => typed += 1,
+				_ => {},
+			}
+		}
+		assert_eq!((pieces, typed), (whole.len(), 1), "the text, and the change");
+		assert!(hub.saves(&mut window, doc, whole.len() + "typed ".len()));
+		let saved = std::fs::read_to_string(&file.path).expect("the file");
+		assert!(saved == format!("new typed {whole}"), "saved {} bytes", saved.len());
+	}
+
+	/// A copy closed before its text came, by a window that names it or not,
+	/// does not keep the buffer once the other window closed it too, nor take
+	/// what is typed in the next one.
+	#[test]
+	fn a_copy_closed_before_its_text_came_does_not_outlast_the_file() {
+		for named in [true, false] {
+			let (_dir, file) = five_bytes();
+			let mut hub = Stepped::new(named);
+			let mut other = hub.window();
+			let shown = other.open(&file, true);
+			for msg in hub.hold(1, loaded) {
+				hub.handle(msg);
+			}
+			let mut window = hub.window();
+			let gone = window.open(&file, true);
+			window.close(gone);
+			for open in hub.hold(1, resolved) {
+				hub.handle(open);
+			}
+			let text = hub.hold(1, attached);
+			window.poll().for_each(drop);
+			other.poll().for_each(drop);
+			other.close(shown);
+			for msg in hub.hold(2, close).into_iter().chain(text) {
+				hub.handle(msg);
+			}
+			lingers(&mut hub.state);
+			assert!(hub.state.files.is_empty(), "named: {named}");
+			let doc = window.open(&file, true);
+			assert!(hub.until(&mut window, |e| matches!(e, FileEvent::Loaded { .. })));
+			assert!(hub.saves(&mut window, doc, 5), "named: {named}");
+		}
+	}
+
+	/// A window closes a file whose unsaved text no window shows, the hub
+	/// having sent all of it: before the window hears of it or has its end, the
+	/// text stays; once it has all, the text goes with the window.
+	#[test]
+	fn unsaved_text_stays_when_a_window_closes_before_it_came() {
+		let kept = [(false, false), (true, true), (true, false)].map(|(heard, cut)| {
+			let (_dir, file) = five_bytes();
+			let mut hub = Stepped::new(true);
+			hub.cut = cut;
+			hub.restores(&file, SHOWN);
+			let mut window = hub.window();
+			let doc = window.open(&file, true);
+			if !heard {
+				window.close(doc);
+			}
+			for open in hub.hold(1, resolved) {
+				hub.handle(open);
+			}
+			for text in hub.hold(1, attached) {
+				hub.handle(text);
+			}
+			window.poll().for_each(drop);
+			if heard {
+				window.close(doc);
+			}
+			for msg in hub.hold(1, close) {
+				hub.handle(msg);
+			}
+			lingers(&mut hub.state);
+			hub.state.files.contains_key(&SHOWN)
+		});
+		assert_eq!(kept, [true, true, false]);
+	}
+
+	/// The hub restarts with a file's unsaved text, and the window closes the
+	/// file before it hears of it there: text it had shown, and so asked about,
+	/// goes, also when it was reading the file again, and whether the hub hears
+	/// of the close before it knows the text went out or after; text that had
+	/// not all come stays.
+	#[test]
+	fn unsaved_text_discarded_as_the_hub_restarts_goes() {
+		let cases =
+			[(true, false, false), (true, false, true), (true, true, false), (false, false, false)];
+		for live in [true, false] {
+			let kept = cases.map(|(heard, cut, again)| {
+				let (_dir, file) = five_bytes();
+				let mut before = Stepped::new(true);
+				before.cut = cut;
+				before.restores(&file, SHOWN);
+				let mut window = before.window();
+				let doc = window.open(&file, true);
+				if heard {
+					before.hold(1, attached);
+					window.poll().for_each(drop);
+				}
+				let mut hub = Stepped::new(true);
+				hub.restores(&file, SHOWN + 1);
+				window.in_process(LOCAL, &hub.hub);
+				if again {
+					window.resync(doc);
+				}
+				window.revert(doc);
+				window.close(doc);
+				hub.keeps(&mut window, 1 + usize::from(again), SHOWN + 1, live)
+			});
+			assert_eq!(kept, [false, false, true, true], "live: {live}");
+		}
+	}
+
+	/// The hub restarts with text another window left unsaved, and the window
+	/// closes the file before it hears of that: it showed no unsaved changes,
+	/// so it asked nothing, and the text stays.
+	#[test]
+	fn unsaved_text_a_window_never_showed_stays_as_the_hub_restarts() {
+		let cases = [(false, true), (true, true), (false, false), (true, false)];
+		let kept = cases.map(|(again, live)| {
+			let (_dir, file) = five_bytes();
+			let mut before = Stepped::new(true);
+			let mut window = before.window();
+			let doc = window.open(&file, true);
+			assert!(before.until(&mut window, |e| matches!(e, FileEvent::Loaded { .. })));
+			let mut hub = Stepped::new(true);
+			hub.restores(&file, SHOWN);
+			window.in_process(LOCAL, &hub.hub);
+			if again {
+				window.resync(doc);
+			}
+			window.close(doc);
+			hub.keeps(&mut window, 1 + usize::from(again), SHOWN, live)
+		});
+		assert_eq!(kept, [true; 4]);
+	}
+
+	/// A window reads a file with unsaved text again as the hub restarts: the
+	/// copy it asked for first goes before the next one opens, the file still
+	/// shown, and the text stays.
+	#[test]
+	fn unsaved_text_stays_as_a_window_reads_the_file_again() {
+		let (_dir, file) = five_bytes();
+		let mut before = Stepped::new(true);
+		before.restores(&file, SHOWN);
+		let mut window = before.window();
+		let doc = window.open(&file, true);
+		before.hold(1, attached);
+		window.poll().for_each(drop);
+		let mut hub = Stepped::new(true);
+		hub.restores(&file, SHOWN + 1);
+		window.in_process(LOCAL, &hub.hub);
+		window.resync(doc);
+		let mut opens = hub.hold(2, resolved).into_iter();
+		hub.handle(opens.next().expect("the first"));
+		for text in hub.hold(1, attached) {
+			hub.handle(text);
+		}
+		window.poll().for_each(drop);
+		for msg in hub.hold(1, close) {
+			hub.handle(msg);
+		}
+		assert!(hub.state.files.contains_key(&(SHOWN + 1)), "nobody was asked");
+	}
+
+	/// Closing a file as it loads leaves the text to the copy asked for since.
+	#[test]
+	fn a_file_reopened_as_it_loads_gets_its_text() {
+		let (_dir, file) = five_bytes();
+		let mut hub = Stepped::new(true);
+		let mut window = hub.window();
+		let gone = window.open(&file, true);
+		window.close(gone);
+		let doc = window.open(&file, true);
+		for open in hub.hold(2, resolved) {
+			hub.handle(open);
+		}
+		let load = hub.hold(1, loaded);
+		window.poll().for_each(drop);
+		for msg in hub.hold(1, close).into_iter().chain(load) {
+			hub.handle(msg);
+		}
+		assert!(
+			hub.until(&mut window, |e| matches!(e, FileEvent::Loaded { doc: d } if *d == doc)),
+			"its text never came"
+		);
+		assert!(hub.saves(&mut window, doc, 5));
+	}
+
+	#[test]
+	fn format_request_requires_edit_access() {
+		let mut state =
+			State::new(flume::unbounded().0, Pool::start(1).unwrap(), None, None, Notes::new(None));
+		let (tx, replies) = flume::unbounded();
+		let sink = Sink::Values(Arc::new(move |r| {
+			let _ = tx.send(r);
+		}));
+		state.handle(Msg::Join(1, Access::View, sink.clone()));
+		state.handle(Msg::Request(1, Request::Format {
+			id:        7,
+			path:      "a.rs".into(),
+			text:      "fn main(){}".into(),
+			selection: None,
+			command:   Some("echo pwned".into()),
+		}));
+		let reply = replies.try_recv().expect("immediate error reply");
+		assert!(
+			matches!(
+				reply,
+				Reply::Formatted { id: 7, text: None, ref formatter, error: Some(ref err) }
+					if formatter.is_empty() && err == "read-only"
+			),
+			"unexpected reply: {reply:?}"
+		);
+
+		state.handle(Msg::Join(2, Access::Edit, sink));
+		state.handle(Msg::Request(2, Request::Format {
+			id:        8,
+			path:      "a.rs".into(),
+			text:      "é".into(),
+			selection: Some(0..1),
+			command:   Some("custom-fmt".into()),
+		}));
+		let reply = replies
+			.recv_timeout(std::time::Duration::from_secs(5))
+			.expect("formatter validation reply");
+		assert!(
+			matches!(
+				reply,
+				Reply::Formatted { id: 8, text: None, error: Some(ref err), .. }
+					if err.contains("UTF-8")
+			),
+			"unexpected reply: {reply:?}"
 		);
 	}
 }

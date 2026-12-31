@@ -115,6 +115,11 @@ pub use subagents::{ChildPart, Log, Observed};
 mod tests;
 mod tools;
 
+/// How many cards draw around a call at most. Agents nest calls as deep as
+/// they like; calls past this list side by side in the innermost card, so
+/// drawing them stays within the stack and the surface's depth limit.
+pub const MAX_NESTING: usize = 16;
+
 /// Where a tool call lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Loc {
@@ -177,7 +182,8 @@ pub struct Cost {
 pub struct Usage {
 	/// Tokens in context.
 	pub used: u64,
-	/// The context window.
+	/// The context window, up to where the agent compacts by itself if it says
+	/// so ([`ext::auto_compact_threshold`]).
 	pub size: u64,
 }
 
@@ -1225,7 +1231,9 @@ impl Transcript {
 					self.charge(&cost);
 					self.session.cost = Some(cost);
 				}
-				self.session.usage = Some(Usage { used: u.used, size: u.size });
+				let size = ext::auto_compact_threshold(u.meta.as_ref())
+					.map_or(u.size, |threshold| threshold.min(u.size));
+				self.session.usage = Some(Usage { used: u.used, size });
 				return Effect::Usage;
 			},
 			_ => {},

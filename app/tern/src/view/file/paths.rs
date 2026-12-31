@@ -2,6 +2,7 @@
 //! folder, home expanded, `.` and `..` folded.
 
 use super::*;
+use crate::pathlink::Kind;
 
 /// The file a path in block `id` names (a link ⌘-clicked or force-clicked),
 /// on the block's host: [`linked_path`] from the block's folder.
@@ -44,6 +45,25 @@ pub fn file_url(
 	let path =
 		crate::pathlink::wsl_at(Path::new(&path), dir, here).unwrap_or_else(|| PathBuf::from(path));
 	Some((path, line, col))
+}
+
+/// The `file:` address a browser block on `file`'s host shows it at, spelled
+/// by the rules of the host's paths rather than this machine's.
+///
+/// `None` where a page there could not load it: a `~` path, which only the
+/// host's hub expands, and a file on a remote Windows host's server share
+/// (its pages load the host's own files, `crate::daemon::remote`'s `origin`).
+pub(super) fn page_url(file: &FileRef) -> Option<String> {
+	use stencil_os::path::{PathStyle, file_url_of};
+	if crate::session::hosts::on_this_machine(file.host) {
+		return stencil_os::path::file_url(&file.path);
+	}
+	let path = file.path.to_str()?;
+	match crate::pathlink::windows_absolute(path) {
+		Some(windows) => file_url_of(windows.replace('\\', "/").as_bytes(), PathStyle::Windows)
+			.filter(|url| url.starts_with("file:///")),
+		None => file_url_of(path.as_bytes(), PathStyle::Unix),
+	}
 }
 
 /// Pane `id`'s directory, which its links resolve from (empty without the
@@ -128,6 +148,34 @@ pub fn link_path(app: &Tern, id: u64, url: &str) -> Option<(PathBuf, Option<u32>
 /// when rooted: `/home/me` is not absolute to a Windows client.
 pub fn resolve(app: &Tern, file: &FileRef) -> PathBuf {
 	resolve_job(app, file)()
+}
+
+/// Looks up `file`, which a followed link names, and hands `then` its
+/// identity ([`resolve`]) and what it is.
+///
+/// This machine's disk is asked on a worker and `then` runs once it answered:
+/// a mount that is slow to, or never does, must not hold the window. Another
+/// host's file is [`Kind::File`] at once, its hub finding out when it opens.
+pub(in crate::view) fn look_up(
+	app: &mut Tern,
+	file: FileRef,
+	then: impl FnOnce(&mut Tern, FileRef, Kind) + 'static,
+) {
+	let host = file.host;
+	let resolve = resolve_job(app, &file);
+	if file.is_note() || !crate::session::hosts::on_this_machine(host) {
+		then(app, FileRef { host, path: resolve() }, Kind::File);
+		return;
+	}
+	link_io(
+		app,
+		move || {
+			let path = resolve();
+			let kind = Kind::of(&path);
+			(path, kind)
+		},
+		move |app, (path, kind)| then(app, FileRef { host, path }, kind),
+	);
 }
 
 /// Capture the focused directory and expand `~` now, leaving filesystem

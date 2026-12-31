@@ -18,12 +18,13 @@ use std::{
 };
 
 pub use files::{
-	EditorConfigOverrides, IndentSetting, LanguageSettings, LineNumberSetting, ResolvedFileSettings,
-	WhitespaceSetting, format_rulers, parse_rulers,
+	EditorConfigOverrides, GitChangesSetting, IndentSetting, LanguageSettings, LineNumberSetting,
+	ResolvedFileSettings, WhitespaceSetting, WrapIndentSetting, format_rulers, parse_rulers,
 };
 pub use keybinds::{Binding, DEFAULT_PREFIX, KeymapPreset, OptionKey, QuickStyle};
 pub use layout::{
-	Gaps, Layout, PaneHeaders, ProgramSettings, TabOrientation, WelcomeIntro, random_intro,
+	Gaps, Layout, PaneHeaders, ProgramSettings, TabGrouping, TabOrientation, TabSorting,
+	WelcomeIntro, random_intro,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -555,6 +556,11 @@ pub struct Settings {
 	/// Whether github.com pull requests, issues and Actions runs open in a
 	/// GitHub block rather than as web pages (Settings › General › Links).
 	pub github_links:            bool = true,
+	/// Whether a click on a link to a remote pane's `localhost` forwards its
+	/// port and opens it in the default browser, wherever other web links
+	/// open (Settings › Hosts › Port forwarding). The link's menu offers it either
+	/// way.
+	pub forward_localhost_links: bool,
 	/// Which website data store new browser blocks start in (macOS and
 	/// Linux; other builds keep every page in the shared one).
 	pub browser_data:            BrowserData,
@@ -572,6 +578,13 @@ pub struct Settings {
 	/// Which machine browser blocks and inline pages of a remote host's
 	/// panes reach at `localhost` (Settings › Hosts › Browser blocks).
 	pub remote_localhost:        RemoteLocalhost,
+	/// The STUN servers that tell this machine's public address, for direct
+	/// connections to and from remote hosts (Settings › Hosts › Direct
+	/// connections), each `name[:port]` or an IPv4 address: `None` for the
+	/// built-in ones, nobody when empty. An entry that names no server is
+	/// left out, never replaced by a built-in one
+	/// (`crate::daemon::remote::use_stun_servers`).
+	pub stun_servers:            Option<Vec<String>>,
 	/// Programs writing the clipboard and the primary selection (OSC 52,
 	/// OSC 5522), kitty's `clipboard_control` `write-clipboard
 	/// write-primary`. Programs never read them.
@@ -712,6 +725,15 @@ pub struct Settings {
 	pub omp_dir:                 String,
 	/// Where the tab list sits.
 	pub tabs:                    TabOrientation,
+	/// What the side tabs are grouped by (Settings › Appearance › Group side
+	/// tabs by): `view::vtabs`.
+	pub tab_grouping:            TabGrouping,
+	/// What each group's tabs are sorted by (Settings › Appearance › Sort side
+	/// tabs): `view::vtabs`.
+	pub tab_sorting:             TabSorting,
+	/// The status groups folded in the side tabs
+	/// ([`TabStatus::key`](crate::session::grouping::TabStatus::key)).
+	pub tab_statuses_folded:     Vec<String>,
 	/// Whether new windows start with their side tabs hidden until needed.
 	/// Each window keeps its own visibility in [`WindowChrome`].
 	pub tabs_autohide:           bool,
@@ -1013,9 +1035,9 @@ pub struct Settings {
 	/// as this changes (`Settings::saved_tray_icon`).
 	#[side(host)]
 	pub tray_icon:               bool = true,
-	/// Reconnect to the remote hosts the last window used when Tern starts.
-	/// Hosts stay saved either way (`daemon::remote::hosts`): off, Settings ›
-	/// Hosts lists them to connect by hand.
+	/// Reconnect to the saved remote hosts, disconnected ones too, when Tern
+	/// starts. They stay saved either way (`daemon::remote::hosts`): off,
+	/// Settings › Hosts lists them to connect by hand.
 	pub reconnect_hosts:         bool = true,
 	/// A remote host that cannot be reached, or whose connection drops,
 	/// says so in a notice; off, only its status in the host lists does. A
@@ -1517,6 +1539,8 @@ pub struct FileSettings {
 	pub wrap_code:                bool = PHONE,
 	/// Prose (Markdown, plain text) wraps long lines.
 	pub wrap_prose:               bool = true,
+	/// Display inset for soft-wrapped rows (`none`, `same`, `indent`).
+	pub wrap_indent:              WrapIndentSetting = WrapIndentSetting::Indent,
 	/// The code view shows line numbers (legacy toggle; synced with
 	/// [`Self::line_number_mode`]).
 	pub line_numbers:             bool = true,
@@ -1538,6 +1562,13 @@ pub struct FileSettings {
 	/// Whitespace rendering mode (`none`, `selection`, `boundary`, `trailing`,
 	/// `all`).
 	pub render_whitespace:        WhitespaceSetting = WhitespaceSetting::Selection,
+	/// How file editors show git changes: `full` in the text with the old
+	/// lines, `gutter` as gutter markers alone, `off` not at all. Git views
+	/// always show the full diff.
+	pub git_changes:              GitChangesSetting = GitChangesSetting::Full,
+	/// Toggling Git changes in the editor turns them off rather than to
+	/// gutter only: the quieter of the two last used.
+	pub git_changes_toggle_off:   bool,
 	/// Show inline git blame at the end of the primary caret's line.
 	pub git_blame_inline:         bool,
 	/// Show the age-tinted git blame lane in the gutter.
@@ -1829,6 +1860,19 @@ impl Settings {
 		saved::<Saved>().tray_icon
 	}
 
+	/// Reads a pane's first-run answers without waiting for queued window
+	/// saves.
+	#[cfg(desktop)]
+	pub(crate) fn saved_acp_answers() -> AcpAnswers {
+		#[derive(Default, Deserialize)]
+		#[serde(default)]
+		struct Saved {
+			agents: AcpAnswers,
+		}
+
+		saved::<Saved>().agents
+	}
+
 	/// The saved [`Settings::share_sessions`] alone, or the default: what
 	/// the tray's Share Sessions row checks each time the file changes,
 	/// without building every setting.
@@ -2079,26 +2123,29 @@ impl Settings {
 		f32::from(self.scroll_speed) / 100.0
 	}
 
-	/// Queues the settings to be written to [`config_dir`] off this thread
-	/// (a newer save replaces one still waiting).
+	/// Queues only edits since `previous` for the background writer and
+	/// advances the window's baseline. A failed save is reported, not
+	/// replayed over a later reload or another writer's correction.
 	///
 	/// # Errors
 	/// No configuration directory, or the settings do not serialize. A failed
 	/// write comes later from [`save_failure`], waking `wake`.
 	#[cfg(native)]
-	pub fn save(&self, wake: stencil_thread::Wake) -> io::Result<()> {
+	pub fn save(&self, previous: &mut Preferences, wake: stencil_thread::Wake) -> io::Result<()> {
 		let dir = config_dir().ok_or_else(|| {
 			io::Error::new(
 				io::ErrorKind::NotFound,
 				stencil_i18n::tr!("core.settings_io.no_config_directory").into_owned(),
 			)
 		})?;
-		let changes = self.changes().map_err(io::Error::other)?;
-		writer::queue(writer::Save { dir, changes, wake });
+		let edits = previous.update(self.changes().map_err(io::Error::other)?);
+		if !edits.is_empty() {
+			writer::queue(writer::Save { dir, edits, wake });
+		}
 		Ok(())
 	}
 
-	/// Writes the settings to [`config_dir`] now, on this thread, after any
+	/// Writes edits since `previous` to [`config_dir`] now, after any
 	/// queued save: a session daemon saving the host preferences a window
 	/// edited for its machine ([`side::apply_host`]).
 	///
@@ -2106,7 +2153,7 @@ impl Settings {
 	/// No configuration directory, or the settings do not serialize or
 	/// write.
 	#[cfg(native)]
-	pub fn save_now(&self) -> io::Result<()> {
+	pub fn save_now(&self, mut previous: Preferences) -> io::Result<()> {
 		let dir = config_dir().ok_or_else(|| {
 			io::Error::new(
 				io::ErrorKind::NotFound,
@@ -2114,7 +2161,7 @@ impl Settings {
 			)
 		})?;
 		flush();
-		write(&dir, self.changes().map_err(io::Error::other)?)
+		ui_state::save(&dir, previous.update(self.changes().map_err(io::Error::other)?))
 	}
 
 	/// Writes the settings to the page's local storage (`wake` is unused: the
@@ -2227,8 +2274,9 @@ const RETIRED: &[&str] = &[
 
 /// Preferences a process answers once and every other keeps: a save that has
 /// not answered the first-run agent-CLI question leaves the file's answer
-/// alone, whichever window or pane wrote it (`agents.auto_acp`).
-const ANSWERED_ELSEWHERE: &[&str] = &["agents.auto_acp"];
+/// alone, whichever window or pane wrote it (`agents.auto_acp`, and
+/// `agents.feedback_mcp`, which the same alert offers).
+const ANSWERED_ELSEWHERE: &[&str] = &["agents.auto_acp", "agents.feedback_mcp"];
 
 /// `changes` ([`Settings::changes`]) with what the file's previous `old`
 /// text holds that the settings did not read ([`keep_unread`]).
@@ -2268,16 +2316,6 @@ fn prune(values: &mut Map<String, Value>, defaults: &Map<String, Value>, path: &
 		}
 		true
 	});
-}
-
-/// Write both parts of the snapshot, leaving unchanged files alone.
-#[cfg(native)]
-fn write(dir: &Path, changes: Value) -> io::Result<()> {
-	let _span = tracing::debug_span!("settings_save", path = %dir.display()).entered();
-	let Value::Object(changes) = changes else {
-		unreachable!("settings serialize as an object")
-	};
-	ui_state::save(dir, changes)
 }
 
 /// The window's own settings a plugin UI's `settings` capability reads
@@ -2411,12 +2449,26 @@ mod theme;
 #[cfg(native)]
 mod ui_state;
 #[cfg(native)]
+pub use ui_state::Preferences;
+#[cfg(native)]
 mod writer;
 
 /// The page's local storage, when the browser allows it.
 #[cfg(wasm)]
 fn local_storage() -> Option<web_sys::Storage> {
 	web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// A pane's first-run answers as saved ([`Settings::saved_acp_answers`]):
+/// the settings sheet shows them while its window has not answered itself.
+#[cfg(desktop)]
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct AcpAnswers {
+	/// [`AgentSettings::auto_acp`](agents::AgentSettings::auto_acp).
+	pub auto_acp:     Option<bool>,
+	/// [`AgentSettings::feedback_mcp`](agents::AgentSettings::feedback_mcp).
+	pub feedback_mcp: Option<bool>,
 }
 
 /// The fields `T` reads of the saved `settings.json`, or `T`'s defaults

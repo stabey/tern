@@ -61,6 +61,26 @@ interface. Settings › Agents › Custom agents adds any command that
 speaks ACP over stdio, and Settings › Agents › MCP servers gives agents in
 Tern's chat more tools.
 
+To report a problem with Tern, or suggest something, from the chat where it
+came up, turn on Settings › Agents › MCP servers › Let agents draft feedback
+to Tern (the question a first `claude` or `codex` asks offers it too) and ask
+the agent in a new chat. What it writes opens as a draft in Tern's report
+dialog: edit it, add a screenshot or Tern's log if you like, and send or
+cancel it. The agent can't send it, and the draft holds only what the agent
+wrote, not the chat or the terminal's output; Tern adds its version and your
+system's details. It works in chats on remote hosts too, once Tern is updated
+there and here, but not from a window on a phone. An agent running its own
+interface, or omp, doesn't get the tool.
+
+When Tern reopens a Copilot or Antigravity chat after a restart, the agent
+gets the flags it was started with again, such as `--sandbox`. MCP servers
+given as JSON to Copilot's `--additional-mcp-config` are not saved, as they
+can hold credentials, and neither are the permissions given alongside them
+(`--allow-tool`, `--yolo`): Copilot asks again. Put the servers in a file
+(`--additional-mcp-config @mcp.json`) to keep both. A chat whose flags can't
+be saved, because they are too long or Tern runs as root or administrator,
+doesn't go back to its session by itself: resume it yourself.
+
 After one of these agents was updated, the next new chat with it opens with
 a **What's New** card: the release notes since the version you last used,
 folded by kind. Type `/changelog` to see the notes of the installed version

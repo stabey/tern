@@ -277,13 +277,19 @@ fn a_file_written_with_the_dirty_buffers_own_text_is_no_conflict() {
 fn a_buffer_whose_edits_were_undone_follows_the_disk() {
 	let (_dir, path) = fixture("undone.txt", "x\n");
 	let hub = hub();
-	let mut a = Window::open(&hub, &path);
+	let (mut a, mut b) = (Window::open(&hub, &path), Window::open(&hub, &path));
 	a.type_at(0, "mine ");
-	let undo = ChangeSet::delete(a.rope.len(), 0..5);
-	undo.apply(&mut a.rope);
-	a.files.edit(a.doc, &undo);
-	a.until(|w| acks(w) == 2);
-	assert!(a.files.dirty(a.doc), "dirty by version, though its text is the disk's");
+	a.files.save(a.doc, None, None);
+	a.until(|w| w.heard(|e| matches!(e, FileEvent::Saved { .. })));
+	b.until(|w| w.text() == "mine x\n" && !w.files.dirty(w.doc));
+
+	for (text, dirty) in [("y", true), ("x", false)] {
+		let edit = ChangeSet::replace(a.rope.len(), 5..6, text);
+		edit.apply(&mut a.rope);
+		a.files.edit(a.doc, &edit);
+		a.until(|w| w.files.dirty(w.doc) == dirty);
+		b.until(|w| w.rope == a.rope && w.files.dirty(w.doc) == dirty);
+	}
 	std::fs::write(&path, "theirs\n").unwrap();
 	a.until(|w| w.heard(|e| matches!(e, FileEvent::Changed { kind: DiskChange::Reloaded, .. })));
 	assert_eq!(disk_changes(&a, DiskChange::Modified), 0, "{:?}", a.heard);
@@ -1013,7 +1019,7 @@ fn a_watched_binary_hears_every_rewrite_until_it_closes() {
 			wait(
 				&mut files,
 				&mut heard,
-				|e| matches!(e, FileEvent::Failed { ticket, error: Error::Binary(_) } if *ticket == doc),
+				|e| matches!(e, FileEvent::Failed { ticket, error: Error::Binary(_), .. } if *ticket == doc),
 			);
 			files.watch(doc, &file);
 			(files, doc, Vec::new())
@@ -1627,7 +1633,7 @@ fn a_search_brings_the_projects_matching_lines_and_a_newer_one_silences_it() {
 	wait(
 		&mut files,
 		&mut heard,
-		|e| matches!(e, FileEvent::Failed { ticket, error: Error::NotFound } if *ticket == missing),
+		|e| matches!(e, FileEvent::Failed { ticket, error: Error::NotFound, .. } if *ticket == missing),
 	);
 }
 

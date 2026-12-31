@@ -1416,8 +1416,9 @@ impl stencil_term::Link for Played {
 	fn clear(&mut self) {}
 }
 
-/// A pane's far end that keeps what the window writes to its program.
-struct Heard(Arc<parking_lot::Mutex<Vec<u8>>>);
+/// A pane's far end that keeps what the window writes to its program (here,
+/// and in the view's tests).
+pub struct Heard(pub Arc<parking_lot::Mutex<Vec<u8>>>);
 
 impl stencil_term::Link for Heard {
 	fn write(&mut self, bytes: &[u8]) {
@@ -1713,7 +1714,7 @@ fn tab_navigation_stays_inside_the_current_space() {
 	let active_id = |s: &Session| s.tab().map(|t| t.id);
 	// Cycling wraps within the space, never into the other one.
 	for _ in 0..4 {
-		s.cycle_tab(1);
+		step_tab(&mut s, 1);
 		assert!(second_tabs.contains(&active_id(&s).expect("a tab")));
 	}
 	s.select_numbered_tab(0);
@@ -1737,6 +1738,14 @@ fn tab_navigation_stays_inside_the_current_space() {
 	assert_eq!(s.space, first_space);
 }
 
+fn step_tab(s: &mut Session, step: isize) {
+	s.select_tab(s.cycled_tab(step).expect("a tab"));
+}
+
+fn step_across(s: &mut Session, step: isize) {
+	s.select_tab(s.cycled_tab_across(step).expect("a tab"));
+}
+
 #[test]
 fn tab_navigation_across_sessions_runs_on_into_the_next_and_wraps() {
 	let mut s = session();
@@ -1754,16 +1763,16 @@ fn tab_navigation_across_sessions_runs_on_into_the_next_and_wraps() {
 	let active = |s: &Session| (s.space, s.tab().map(|t| t.id));
 	// Forwards: through the first session, on into the second, back round.
 	for step in 1..=4 {
-		s.cycle_tab_across(1);
+		step_across(&mut s, 1);
 		let id = all[step % 4];
 		let space = if a.contains(&id) { first } else { second };
 		assert_eq!(active(&s), (space, Some(id)), "step {step}");
 	}
 	// Backwards from the first tab: the last session's last tab.
-	s.cycle_tab_across(-1);
+	step_across(&mut s, -1);
 	assert_eq!(active(&s), (second, Some(b[1])));
-	s.cycle_tab_across(-1);
-	s.cycle_tab_across(-1);
+	step_across(&mut s, -1);
+	step_across(&mut s, -1);
 	assert_eq!(active(&s), (first, Some(a[1])));
 }
 
@@ -1804,7 +1813,7 @@ fn vertical_tab_navigation_across_sessions_follows_host_grouping_order() {
 	s.select_tab(expected_vertical[0]);
 	let active = |s: &Session| (s.space, s.tab().expect("active tab").id);
 	for step in 1..=expected_v_pairs.len() {
-		s.cycle_tab_across(1);
+		step_across(&mut s, 1);
 		assert_eq!(
 			active(&s),
 			expected_v_pairs[step % expected_v_pairs.len()],
@@ -1812,7 +1821,7 @@ fn vertical_tab_navigation_across_sessions_follows_host_grouping_order() {
 		);
 	}
 	for step in 1..=expected_v_pairs.len() {
-		s.cycle_tab_across(-1);
+		step_across(&mut s, -1);
 		let idx = expected_v_pairs.len() - (step % expected_v_pairs.len());
 		let idx = if idx == expected_v_pairs.len() {
 			0
@@ -1837,7 +1846,7 @@ fn vertical_tab_navigation_across_sessions_follows_host_grouping_order() {
 	assert_ne!(expected_h_pairs, expected_v_pairs);
 	s.select_tab(expected_horizontal[0]);
 	for step in 1..=expected_h_pairs.len() {
-		s.cycle_tab_across(1);
+		step_across(&mut s, 1);
 		assert_eq!(
 			active(&s),
 			expected_h_pairs[step % expected_h_pairs.len()],
@@ -2248,6 +2257,82 @@ fn durations_read_at_every_scale() {
 	assert_eq!(duration(Duration::from_mins(62)), "1h 02m");
 }
 
+/// Exercise the window, writer and disk together, with the config directory
+/// private to this test process.
+#[cfg(native)]
+#[test]
+fn window_saves_keep_external_preferences() {
+	let dir = tempfile::tempdir().unwrap();
+	// SAFETY: nextest runs each test in its own process. No settings
+	// worker has started here yet.
+	unsafe { std::env::set_var(crate::settings::CONFIG_DIR_ENV, dir.path()) };
+	let file = dir.path().join("settings.json");
+	let read = || {
+		crate::settings::flush();
+		serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap()
+	};
+	std::fs::write(&file, br#"{"font_size":10,"hibernate":{"idle_minutes":5}}"#).unwrap();
+	let mut window = Session::new(Settings::load(), dir.path().to_owned(), true);
+	window.ephemeral = false;
+	let updated = br#"{"font_size":10,"hibernate":{"idle_minutes":120,"visible_idle_minutes":120},"share_sessions":false}"#;
+	std::fs::write(&file, updated).unwrap();
+	window.zoom_font(11);
+	let saved = read();
+	assert_eq!(saved["font_size"], 11);
+	assert_eq!(saved["hibernate"]["idle_minutes"], 120);
+	assert_eq!(saved["hibernate"]["visible_idle_minutes"], 120);
+	assert_eq!(saved["share_sessions"], false);
+
+	// A device-local change alone must not touch the synced file.
+	std::fs::write(&file, updated).unwrap();
+	window.settings.tabs_width = Some(294);
+	window.save_settings();
+	crate::settings::flush();
+	assert_eq!(std::fs::read(&file).unwrap(), updated);
+	assert_eq!(Settings::load().tabs_width, Some(294));
+
+	// A reload establishes a new baseline, even for a value this window
+	// had before reloading. A deliberate edit can still reset a preference.
+	window.reload_settings();
+	window.settings.hibernate.idle_minutes = 5;
+	window.save_settings();
+	assert_eq!(read()["hibernate"]["idle_minutes"], 5);
+	window.settings.hibernate.idle_minutes = Settings::default().hibernate.idle_minutes;
+	window.save_settings();
+	assert_eq!(read()["hibernate"], serde_json::json!({"visible_idle_minutes":120}));
+
+	// The daemon or tray may have read its own copy before the window
+	// saved. Its synchronous save must keep the window's edits too.
+	let mut tray = Settings::load();
+	let previous = crate::settings::Preferences::from(&tray);
+	window.zoom_font(15);
+	window.zoom_font(16);
+	tray.share_sessions = true;
+	tray.save_now(previous).unwrap();
+	let saved = Settings::load();
+	assert!(saved.share_sessions);
+	assert_eq!(saved.font_size, 16);
+
+	// A failed write must not get replayed over the user's repair, even
+	// if the next save is an unrelated edit.
+	std::fs::write(&file, b"{").unwrap();
+	window.zoom_font(17);
+	crate::settings::flush();
+	assert!(crate::settings::save_failure().is_some());
+	assert_eq!(std::fs::read(&file).unwrap(), b"{");
+	std::fs::write(&file, br#"{"font_size":18}"#).unwrap();
+	window.reload_settings();
+	window.toggle_copy_on_select();
+	assert_eq!(read()["font_size"], 18);
+
+	for empty in ["", "  \n"] {
+		std::fs::write(&file, empty).unwrap();
+		window.reload_settings();
+		window.zoom_font(19);
+		assert_eq!(read()["font_size"], 19);
+	}
+}
+
 /// A window takes on the settings another window of the process saved, so
 /// a save of its own keeps them: the widget bar one window set up survives
 /// another window's later save.
@@ -2274,6 +2359,10 @@ fn a_save_in_one_window_keeps_what_another_saved() {
 	let saved = Settings::load();
 	assert_eq!(saved.widgets, widgets);
 	assert!(saved.copy_on_select);
+	// The adopted widget list, not b's startup defaults, is the baseline
+	// for this reset.
+	b.set_widgets(Vec::new());
+	assert!(Settings::load().widgets.is_empty());
 }
 
 #[test]

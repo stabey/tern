@@ -165,7 +165,7 @@ pub fn show_file(app: &mut Tern, id: u64, file: &Rc<FileDoc>) {
 					crate::view::defer(doc, move |app| menu(app, id, x, y, at));
 					true
 				},
-				EditorAction::SelectionChanged => {
+				EditorAction::SelectionChanged | EditorAction::SelectionSynced => {
 					crate::view::defer(doc, move |app| marks(app, id));
 					true
 				},
@@ -186,7 +186,7 @@ pub fn show_file(app: &mut Tern, id: u64, file: &Rc<FileDoc>) {
 					crate::view::defer(doc, move |app| menu(app, id, x, y, at));
 					true
 				},
-				CodeAction::SelectionChanged => {
+				CodeAction::SelectionChanged | CodeAction::SelectionSynced => {
 					crate::view::defer(doc, move |app| marks(app, id));
 					true
 				},
@@ -589,6 +589,13 @@ pub fn open_find(app: &mut Tern, id: u64) -> bool {
 				.unwrap_or(false)
 		})
 		.unwrap_or(false)
+}
+
+/// Block `id`'s code view's find bar while it is open.
+pub fn find_bar(app: &Tern, id: u64) -> Option<stencil_ui::NodeId> {
+	let editor = &super::view(app, id)?.editor;
+	let view = editor.view.filter(|_| editor.shows)?;
+	view.view(&app.ui)?.find_bar(&app.ui)
 }
 
 /// Searches block `id`'s shown file for `query` (scenarios).

@@ -470,13 +470,19 @@ fn ephemeral_pane_isolates_tern_acp_child_process() {
 
 		let env_file = out_dir.join("pane-env.txt");
 		let done_file = out_dir.join("acp-done.txt");
+		// A fork consumes its handoff even when malformed, then stops before
+		// launching the agent. Only the disposable cache should be consulted.
+		let forks = scratch.join("config/acp-cache/forks");
+		std::fs::create_dir_all(&forks).unwrap();
+		let handoff = forks.join("canary.json");
+		std::fs::write(&handoff, b"invalid").unwrap();
 		let tern_bin = env!("CARGO_BIN_EXE_tern");
 		let script = format!(
 			"printf 'CONFIG=%s\\nSOCKET=%s\\nPANE_SOCKET=%s\\nPANE=%s\\n' \"$TERN_CONFIG_DIR\" \
-			 \"$TERN_DAEMON_SOCKET\" \"$TERN_PANE_SOCKET\" \"$TERN_PANE\" > '{}'; '{}' acp \
+			 \"$TERN_DAEMON_SOCKET\" \"$TERN_PANE_SOCKET\" \"$TERN_PANE\" > '{}'; '{tern_bin}' acp \
+			 --fork claude:canary --handoff canary >/dev/null 2>&1; '{tern_bin}' acp \
 			 nonexistent-canary-agent >/dev/null 2>&1; printf '%s\\n' \"$?\" > '{}'",
 			env_file.display(),
-			tern_bin,
 			done_file.display(),
 		);
 		let args = vec![
@@ -524,6 +530,7 @@ fn ephemeral_pane_isolates_tern_acp_child_process() {
 
 		let code = std::fs::read_to_string(&done_file).expect("read acp exit code");
 		assert_eq!(code.trim(), "2", "unknown agent should exit 2 cleanly");
+		assert!(!handoff.exists(), "child tern acp did not use the disposable cache");
 
 		assert!(!daemon_canary.finish(), "child tern acp must not dial live daemon.sock");
 		assert!(!pane_canary.finish(), "child tern acp must not dial inherited TERN_PANE_SOCKET");
