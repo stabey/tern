@@ -216,6 +216,11 @@ pub fn mount(app: &mut Tern) {
 	// the event, without accepting a drop on the sidebar's reveal strip.
 	for kind in [EventKind::DragOver, EventKind::DragLeave] {
 		app.ui.on_capture_event(body, kind, |doc, ev| {
+			// A change of target sends a leave before the next over. It
+			// must not restart the sidebar's dwell timer.
+			if ev.kind == EventKind::DragLeave && doc.input().drag_target().is_some() {
+				return;
+			}
 			if moving_pane(doc, ev).is_some() {
 				let at = (ev.kind == EventKind::DragOver).then_some((ev.x, ev.y));
 				super::defer_tracked(doc, move |app| super::sidebar::pointer(app, at));

@@ -976,6 +976,34 @@ mod tests {
 	}
 
 	#[test]
+	fn crossing_from_the_tiles_bar_to_the_strip_keeps_the_reveal_deadline() {
+		use stencil_ui::{DragOps, input::DragKinds};
+
+		use crate::view::panedrag;
+
+		let mut app = app(Layout::Tiles, TabOrientation::Vertical);
+		set_hidden(&mut app, true);
+		wait(&mut app);
+		let pane = app.session.focus_id().expect("a pane");
+		panedrag::begin(&mut app, panedrag::Dragged::Pane(pane));
+		let kinds = DragKinds { text: true, ..DragKinds::default() };
+		let (allowed, mods) = (DragOps::MOVE, Modifiers::default());
+		let start = app.ui.now;
+		app.ui
+			.handle_input(InputEvent::DragEnter { x: 2.0, y: 20.0, kinds, allowed, mods });
+		app.drain_deferred();
+		let bar = app.ui.input().drag_target().expect("the top bar");
+		stencil_window::update(&mut app, start + REVEAL_MS / 2.0);
+		assert!(!out(&app));
+		app.ui
+			.handle_input(InputEvent::DragOver { x: 2.0, y: 100.0, allowed, mods });
+		app.drain_deferred();
+		assert_ne!(app.ui.input().drag_target().expect("the sidebar strip"), bar);
+		stencil_window::update(&mut app, start + REVEAL_MS);
+		assert!(out(&app), "time over both targets counts toward the same reveal");
+	}
+
+	#[test]
 	fn only_a_pane_drag_resting_on_the_edge_reveals_the_sidebar() {
 		use stencil_ui::{DragOps, input::DragKinds};
 
