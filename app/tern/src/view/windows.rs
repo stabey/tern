@@ -333,7 +333,7 @@ pub struct Launched {
 	/// What its first tab runs (`tern -e COMMAND`).
 	pub command: Option<String>,
 	/// `tern FILE[:LINE[:COL]]`: the file, opened in a tab of its own.
-	pub file:    Option<(std::path::PathBuf, Option<u32>, Option<u32>)>,
+	pub file:    Option<(std::path::PathBuf, Option<stencil_code::LineRange>, Option<u32>)>,
 }
 
 /// A window's entry among the open windows, gone with the window.
@@ -647,8 +647,8 @@ fn leave_pending(app: &Tern) {
 
 /// Starts what one window carries: the updater, the report senders
 /// and the tool managers. The first window of a launch
-/// does once it can be woken, and the window that takes over from it
-/// ([`inherit`]).
+/// does once it takes input (`window::start_services`), and the window that
+/// takes over from it ([`inherit`]).
 #[cfg(desktop)]
 pub(super) fn carry(app: &mut Tern) {
 	use super::services::Capability;
@@ -660,7 +660,8 @@ pub(super) fn carry(app: &mut Tern) {
 	super::account::attach(app, bus.waker(Capability::Account));
 	super::update::start(app, bus.waker(Capability::Update));
 	if let Some(access) = super::account::access(app) {
-		crate::report::start(access.clone());
+		let reports = access.clone();
+		crate::report::start(move || reports.token(crate::report::TOKEN_WAIT).ok());
 		crate::crash::start(access);
 	}
 	super::managed::start(app, &bus.waker(Capability::Managed));
@@ -699,8 +700,11 @@ fn dock_badge(app: &Tern) -> Option<usize> {
 	let mut panes = smallvec::SmallVec::<[u64; 8]>::new();
 	if enabled {
 		panes.extend(app.session.inbox.entries().iter().filter_map(|entry| {
-			matches!(entry.kind(), Kind::StatusWait | Kind::Finished | Kind::Failed)
-				.then_some(entry.pane)
+			matches!(
+				entry.kind(),
+				Kind::StatusWait | Kind::PasswordWait | Kind::Finished | Kind::Failed
+			)
+			.then_some(entry.pane)
 		}));
 		panes.sort_unstable();
 		panes.dedup();
@@ -1615,6 +1619,12 @@ fn open_windows(app: &mut Tern, host: &mut Host) {
 	if app.session.attached() {
 		app.windows.reopens.extend(app.session.take_reopen());
 	}
+	// They share this window's account ([`super::account::share`]), whose
+	// worker starts with the launch's services.
+	#[cfg(desktop)]
+	if app.launch.services_due {
+		return;
+	}
 	while let Some((key, action)) = next_open(app) {
 		let attach = match action {
 			Open::Restore | Open::Quick => Attach::Restore,
@@ -1989,7 +1999,8 @@ mod tests {
 		assert_eq!(dock_badge(&app), None, "off by default");
 		app.session.settings.agents.dock_badge = true;
 		assert_eq!(dock_badge(&app), Some(2), "each unread pane counts once");
-		app.session.resolve_status_wait(first);
+		app.session
+			.resolve_wait(first, crate::inbox::Kind::StatusWait);
 		assert_eq!(dock_badge(&app), None, "the first pane still has an unread turn");
 		let finished = app
 			.session
@@ -2006,7 +2017,8 @@ mod tests {
 		assert_eq!(dock_badge(&app), Some(0), "reading clears the last unread turn");
 		app.session.record_status_wait(first, None);
 		assert_eq!(dock_badge(&app), Some(1));
-		app.session.resolve_status_wait(first);
+		app.session
+			.resolve_wait(first, crate::inbox::Kind::StatusWait);
 		assert_eq!(dock_badge(&app), Some(0), "resolving the only request clears the badge");
 	}
 

@@ -248,6 +248,9 @@ message Spawn {
   // ran. Unset, or a block the daemon no longer keeps: the program afresh,
   // as a daemon before those levels starts it.
   optional uint64 reopens = 12;
+  // The target host's local Session id whose saved Start folder to use
+  // (protocol 108). When set, cwd is "~", the host default for older daemons.
+  optional uint64 folder_of = 13;
 }
 
 // What a window asks the daemon.
@@ -350,7 +353,7 @@ message Request {
   // `Reply.Viewers` once someone does and at each change.
   message FollowViewers {}
   // Tell this single-key window the sessions of all window keys (level
-  // 108), answered by `Reply.WindowSessions` now and at each change.
+  // 115), answered by `Reply.WindowSessions` now and at each change.
   message FollowWindowSessions {}
   // This window's user asked for it or has had its panes on screen (level
   // 96; said once on each connection): another window of its key closing
@@ -1163,7 +1166,7 @@ message Request {
     ActFor act_for = 96;
     // Level 100.
     SessionEnv session_env = 97;
-    // Level 108.
+    // Level 115.
     FollowWindowSessions follow_window_sessions = 98;
   }
   // 71: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
@@ -1294,6 +1297,9 @@ message PaneInfo {
   bool can_sleep = 19;
   // No question of its program waits for an answer (level 94).
   bool settled = 20;
+  // The `<agent>:<session>` the `tern acp` chat it runs reported
+  // (`tern_acp_session`).
+  optional string acp_session = 21;
 }
 
 // One process of a pane.
@@ -1496,7 +1502,7 @@ message Reply {
     repeated string keeping = 1;
     repeated string losing = 2;
   }
-  // The full list for `Request.FollowWindowSessions` (level 108), even
+  // The full list for `Request.FollowWindowSessions` (level 115), even
   // when empty: by window number, then in each window's session order.
   message WindowSessions {
     message Session {
@@ -1862,6 +1868,12 @@ message Reply {
     uint64 pane = 1;
     bool on = 2;
   }
+  // The program in front of a pane's terminal, past a shell waiting on it,
+  // on sync and changes (level 113); without a `program`, it cannot be told.
+  message Foreground {
+    uint64 pane = 1;
+    optional string program = 2;
+  }
   // What the tmux client running in pane `pane` shows (level 32); without a
   // `view`, no tmux client runs there any more.
   message Tmux {
@@ -2208,8 +2220,10 @@ message Reply {
     Viewers viewers = 76;
     // Level 106.
     PluginUiAck plugin_ui_ack = 77;
-    // Level 108.
-    WindowSessions window_sessions = 78;
+    // Level 113.
+    Foreground foreground = 78;
+    // Level 115.
+    WindowSessions window_sessions = 79;
   }
   // 59: `Permissions` (level 57), retired: the daemon runs as Tern on macOS.
   reserved 17, 21, 59;
