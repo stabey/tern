@@ -1176,9 +1176,10 @@ fn entries<'a>(
 ) -> Vec<ListEntry<'a>> {
 	let mut out = Vec::with_capacity(groups.len() + heads.len());
 	let mut groups = groups.iter().peekable();
+	let entry = |group: &'a Group| (list, ListKey::Group(group.key.clone()), Entry::Group(group));
 	let mut add_groups = |host, out: &mut Vec<ListEntry<'a>>| {
 		while let Some(group) = groups.next_if(|g| g.key.host() == host) {
-			out.push((list, ListKey::Group(group.key.clone()), Entry::Group(group)));
+			out.push(entry(group));
 		}
 	};
 	if heads.first().is_none_or(|head| !head.local) {
@@ -1209,6 +1210,9 @@ fn entries<'a>(
 			}
 		}
 	}
+	// `Session::listed_spaces` puts sessions without a host record last.
+	// They have no heading, but their tabs still belong in the list.
+	out.extend(groups.map(entry));
 	if out.len() == heads.len() {
 		let text = if query.is_empty() {
 			stencil_i18n::tr!("core.vtabs.no_tabs")
